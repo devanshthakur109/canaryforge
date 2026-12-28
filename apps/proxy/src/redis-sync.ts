@@ -67,6 +67,7 @@ export interface RedisRouteSyncOptions {
   readonly connectTimeoutMs?: number;
   readonly commandTimeoutMs?: number;
   readonly maxRetryDelayMs?: number;
+  readonly onRouteRemoved?: (projectSlug: string) => void;
 }
 
 export interface RedisRouteSyncInstance extends RouteSyncStatusProvider {
@@ -167,7 +168,7 @@ export function createRedisRouteSync(options: RedisRouteSyncOptions): RedisRoute
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
   const maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
-  const { routingTable } = options;
+  const { routingTable, onRouteRemoved } = options;
 
   const commandClient = new Redis(options.redisUrl, {
     lazyConnect: true,
@@ -284,6 +285,7 @@ export function createRedisRouteSync(options: RedisRouteSyncOptions): RedisRoute
       const rawJson = await commandClient.hget(routesHashKey, projectSlug);
       if (rawJson === null) {
         routingTable.removeProjectRoute(projectSlug);
+        onRouteRemoved?.(projectSlug);
         lastSyncAt = new Date().toISOString();
         lastError = null;
         return;
@@ -333,6 +335,7 @@ export function createRedisRouteSync(options: RedisRouteSyncOptions): RedisRoute
       await handleUpsert(event.projectSlug);
     } else if (event.type === 'REMOVE') {
       routingTable.removeProjectRoute(event.projectSlug);
+      onRouteRemoved?.(event.projectSlug);
       lastSyncAt = new Date().toISOString();
       lastError = null;
     } else {

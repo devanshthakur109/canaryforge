@@ -56,6 +56,9 @@ async function main(): Promise<void> {
       logger,
       routesHashKey: env.PROXY_ROUTES_HASH_KEY,
       eventsChannel: env.PROXY_ROUTE_EVENTS_CHANNEL,
+      onRouteRemoved: (projectSlug) => {
+        telemetry.removeProject(projectSlug);
+      },
     });
     const bootstrapResult = await routeSync.start();
     if (!bootstrapResult.ok) {

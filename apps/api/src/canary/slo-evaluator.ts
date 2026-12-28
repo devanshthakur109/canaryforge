@@ -9,6 +9,7 @@ export const DEFAULT_SLO_POLICY = {
   maxP95LatencyMs: 500,
   maxLatencyMultiplier: 2.5,
   minSampleRequests: 10,
+  consecutiveBreaches: 1,
 } as const satisfies CanarySloPolicy;
 
 export interface CanarySloPolicy {
@@ -17,6 +18,7 @@ export interface CanarySloPolicy {
   readonly maxP95LatencyMs: number;
   readonly maxLatencyMultiplier: number;
   readonly minSampleRequests: number;
+  readonly consecutiveBreaches: number;
 }
 
 export interface RolloutStepSpec {
@@ -95,6 +97,7 @@ export function extractSloPolicyFromProject(canaryConfigJson: unknown): CanarySl
     maxP95LatencyMs: slo.maxP95LatencyMs,
     maxLatencyMultiplier: slo.maxP95LatencyRatio,
     minSampleRequests: slo.minSampleRequests,
+    consecutiveBreaches: slo.consecutiveBreaches,
   };
 }
 
@@ -135,6 +138,8 @@ export function evaluateCanarySlo(input: EvaluateCanarySloInput): SloEvaluationR
     maxLatencyMultiplier:
       input.thresholds?.maxLatencyMultiplier ?? DEFAULT_SLO_POLICY.maxLatencyMultiplier,
     minSampleRequests: input.thresholds?.minSampleRequests ?? DEFAULT_SLO_POLICY.minSampleRequests,
+    consecutiveBreaches:
+      input.thresholds?.consecutiveBreaches ?? DEFAULT_SLO_POLICY.consecutiveBreaches,
   };
   const evaluatedAt = input.evaluatedAt ?? new Date().toISOString();
   const { v1, v2 } = input;

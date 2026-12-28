@@ -128,17 +128,29 @@ export function parseDockerContainerStats(raw: unknown): ParsedContainerStats {
   };
 }
 
-function resolveTrack(labels: Readonly<Record<string, string>>): ContainerTrack | null {
-  const candidates = [labels['canaryforge.track'], labels['canaryforge.version']];
-  for (const candidate of candidates) {
-    if (candidate === undefined) {
-      continue;
-    }
-    const normalized = candidate.trim().toLowerCase();
-    if (normalized === 'v1') {
+const V1_VERSION_PATTERN = /^v1(?:$|[.\-_])/i;
+const V2_VERSION_PATTERN = /^v2(?:$|[.\-_])/i;
+
+/**
+ * Resolves a container's deployment track ('v1' | 'v2') from Docker labels.
+ * Prefers the explicit `canaryforge.track` label and falls back to semver/tagged
+ * `canaryforge.version` values (e.g. `v1.0.0`, `v2-rc1`, `v2_canary`).
+ */
+export function resolveTrack(labels: Readonly<Record<string, string>>): ContainerTrack | null {
+  const trackLabel = labels['canaryforge.track']?.trim().toLowerCase();
+  if (trackLabel === 'v1') {
+    return 'v1';
+  }
+  if (trackLabel === 'v2') {
+    return 'v2';
+  }
+
+  const versionLabel = labels['canaryforge.version']?.trim();
+  if (versionLabel !== undefined && versionLabel.length > 0) {
+    if (V1_VERSION_PATTERN.test(versionLabel)) {
       return 'v1';
     }
-    if (normalized === 'v2') {
+    if (V2_VERSION_PATTERN.test(versionLabel)) {
       return 'v2';
     }
   }

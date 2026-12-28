@@ -276,4 +276,56 @@ describe('Proxy Sliding-Window Telemetry (@canaryforge/proxy)', () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(updates.some((entry) => entry.includes(slug))).toBe(true);
   });
+
+  it('computes bucket-weighted percentiles accurately and evicts removed/stale projects', () => {
+    const metrics = createSlidingWindowMetrics({
+      windowSeconds: 60,
+      maxSamplesPerBucket: 50,
+    });
+    const baseMs = 1_700_000_000_000;
+
+    // Heavy bucket: 5,000 requests at 200ms (capped at 50 samples -> weight 100 each)
+    for (let i = 0; i < 5_000; i += 1) {
+      metrics.recordRequest({
+        projectSlug: 'weighted-svc',
+        version: 'v2',
+        statusCode: 200,
+        latencyMs: 200,
+        timestamp: baseMs,
+      });
+    }
+    // Light bucket: 10 requests at 10ms (10 samples -> weight 1 each)
+    for (let i = 0; i < 10; i += 1) {
+      metrics.recordRequest({
+        projectSlug: 'weighted-svc',
+        version: 'v2',
+        statusCode: 200,
+        latencyMs: 10,
+        timestamp: baseMs + 1_000,
+      });
+    }
+
+    const snap = metrics.getSnapshot('weighted-svc', baseMs + 1_000);
+    expect(snap.v2.totalRequests).toBe(5_010);
+    expect(snap.v2.p50Ms).toBe(200);
+    expect(snap.v2.p95Ms).toBe(200);
+    expect(snap.v2.p99Ms).toBe(200);
+
+    // Explicit removal
+    metrics.recordRequest({
+      projectSlug: 'removed-svc',
+      version: 'v1',
+      statusCode: 200,
+      latencyMs: 15,
+      timestamp: baseMs,
+    });
+    expect(metrics.removeProject('removed-svc')).toBe(true);
+    expect(metrics.removeProject('removed-svc')).toBe(false);
+    expect(metrics.getProjectSlugs()).not.toContain('removed-svc');
+
+    // Idle eviction via pruneStaleProjects
+    expect(metrics.pruneStaleProjects(baseMs + 20_000, 60)).toBe(0);
+    expect(metrics.pruneStaleProjects(baseMs + 62_000, 60)).toBe(1);
+    expect(metrics.getProjectSlugs()).toEqual([]);
+  });
 });

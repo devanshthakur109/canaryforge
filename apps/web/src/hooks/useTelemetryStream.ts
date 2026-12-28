@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ApiClientError,
   buildTelemetryWsUrl,
   type AggregatedProjectTelemetryDto,
   type ApiClient,
@@ -74,13 +75,13 @@ export function useTelemetryStream(
     setLastUpdatedAt(null);
     attemptRef.current = 0;
 
-    const accessToken = api.getTokens()?.accessToken;
-    if (projectSlug === undefined || projectSlug.trim() === '' || accessToken === undefined) {
+    if (projectSlug === undefined || projectSlug.trim() === '' || api.getTokens() === null) {
       setStatus('disconnected');
       return;
     }
 
     let disposed = false;
+    const isDisposed = (): boolean => disposed;
 
     const clearReconnectTimer = (): void => {
       if (reconnectTimerRef.current !== undefined) {
@@ -89,14 +90,76 @@ export function useTelemetryStream(
       }
     };
 
-    const connect = (): void => {
-      if (disposed) {
+    const scheduleReconnect = (): void => {
+      if (isDisposed()) {
+        return;
+      }
+      if (api.getTokens() === null) {
+        setStatus('disconnected');
+        return;
+      }
+      clearReconnectTimer();
+      const delayMs = Math.min(
+        BASE_RECONNECT_DELAY_MS * 2 ** attemptRef.current,
+        MAX_RECONNECT_DELAY_MS,
+      );
+      attemptRef.current += 1;
+      setStatus('reconnecting');
+      reconnectTimerRef.current = window.setTimeout(() => {
+        void connect();
+      }, delayMs);
+    };
+
+    const resolveWsUrl = async (): Promise<string | null> => {
+      const freshAccessToken = api.getTokens()?.accessToken;
+      if (freshAccessToken === undefined) {
+        return null;
+      }
+      try {
+        const { ticket } = await api.issueWsTicket();
+        return buildTelemetryWsUrl({ ticket, projectSlug });
+      } catch (error: unknown) {
+        // Stop reconnecting if auth expired and refresh cleared tokens.
+        if (
+          api.getTokens() === null ||
+          (error instanceof ApiClientError && error.statusCode === 401)
+        ) {
+          return null;
+        }
+        // Only fall back to legacy JWT query auth when server does not implement /ws-ticket (404).
+        if (error instanceof ApiClientError && error.statusCode === 404) {
+          const fallbackToken = api.getTokens()?.accessToken;
+          return fallbackToken !== undefined
+            ? buildTelemetryWsUrl({ token: fallbackToken, projectSlug })
+            : null;
+        }
+        throw error;
+      }
+    };
+
+    const connect = async (): Promise<void> => {
+      if (isDisposed()) {
         return;
       }
       clearReconnectTimer();
       setStatus(attemptRef.current === 0 ? 'connecting' : 'reconnecting');
 
-      const url = buildTelemetryWsUrl(accessToken, projectSlug);
+      let url: string | null;
+      try {
+        url = await resolveWsUrl();
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+
+      if (isDisposed()) {
+        return;
+      }
+      if (url === null) {
+        setStatus('disconnected');
+        return;
+      }
+
       const ws = new WebSocket(url);
       socketRef.current = ws;
 
@@ -124,22 +187,6 @@ export function useTelemetryStream(
         });
       });
 
-      const scheduleReconnect = (): void => {
-        if (disposed) {
-          return;
-        }
-        clearReconnectTimer();
-        const delayMs = Math.min(
-          BASE_RECONNECT_DELAY_MS * 2 ** attemptRef.current,
-          MAX_RECONNECT_DELAY_MS,
-        );
-        attemptRef.current += 1;
-        setStatus('reconnecting');
-        reconnectTimerRef.current = window.setTimeout(() => {
-          connect();
-        }, delayMs);
-      };
-
       ws.addEventListener('close', () => {
         if (socketRef.current === ws) {
           socketRef.current = null;
@@ -152,7 +199,7 @@ export function useTelemetryStream(
       });
     };
 
-    connect();
+    void connect();
 
     return () => {
       disposed = true;

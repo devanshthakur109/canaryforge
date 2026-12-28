@@ -1,7 +1,11 @@
+import type { Redis } from 'ioredis';
 import { CanaryState, TrafficRuleMode, type PrismaClient } from '../db/prisma.js';
+import { acquireRedisLock } from '../db/redis-lock.js';
 import type { CanaryStateMachineInstance } from './state-machine.js';
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 2_000;
+export const DEFAULT_WATCHDOG_LOCK_TTL_MS = 10_000;
+export const WATCHDOG_LOCK_KEY_PREFIX = 'canaryforge:lock:watchdog:';
 
 export interface CanaryWatchdogLogger {
   readonly warn?: (obj: Record<string, unknown>, msg: string) => void;
@@ -11,7 +15,9 @@ export interface CanaryWatchdogLogger {
 export interface CanaryWatchdogOptions {
   readonly prisma: PrismaClient;
   readonly stateMachine: CanaryStateMachineInstance;
+  readonly redis?: Redis;
   readonly intervalMs?: number;
+  readonly lockTtlMs?: number;
   readonly logger?: CanaryWatchdogLogger;
 }
 
@@ -23,8 +29,9 @@ export interface CanaryWatchdogInstance {
 }
 
 export function createCanaryWatchdog(options: CanaryWatchdogOptions): CanaryWatchdogInstance {
-  const { prisma, stateMachine, logger } = options;
+  const { prisma, stateMachine, redis, logger } = options;
   const intervalMs = options.intervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
+  const lockTtlMs = options.lockTtlMs ?? DEFAULT_WATCHDOG_LOCK_TTL_MS;
 
   const inFlightProjects = new Set<string>();
   let isTickRunning = false;
@@ -54,7 +61,19 @@ export function createCanaryWatchdog(options: CanaryWatchdogOptions): CanaryWatc
               return;
             }
             inFlightProjects.add(projectId);
+            let releaseLock: (() => Promise<void>) | undefined;
             try {
+              if (redis !== undefined) {
+                const lock = await acquireRedisLock(
+                  redis,
+                  `${WATCHDOG_LOCK_KEY_PREFIX}${projectId}`,
+                  lockTtlMs,
+                );
+                if (!lock.acquired) {
+                  return;
+                }
+                releaseLock = lock.release;
+              }
               await stateMachine.evaluateAndProgressRollout(projectId, nowMs);
             } catch (error: unknown) {
               logger?.error?.(
@@ -65,6 +84,9 @@ export function createCanaryWatchdog(options: CanaryWatchdogOptions): CanaryWatc
                 'SLO watchdog evaluation failed for project',
               );
             } finally {
+              if (releaseLock !== undefined) {
+                await releaseLock();
+              }
               inFlightProjects.delete(projectId);
             }
           }),

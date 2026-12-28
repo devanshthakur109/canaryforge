@@ -13,6 +13,7 @@ import {
 
 export const CANARYFORGE_RELEASE_ID_LABEL = 'canaryforge.releaseId';
 export const CANARYFORGE_VERSION_LABEL = 'canaryforge.version';
+export const CANARYFORGE_TRACK_LABEL = 'canaryforge.track';
 
 const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024; // 256 MiB
 const DEFAULT_NANO_CPUS = 500_000_000; // 0.5 vCPU
@@ -381,6 +382,7 @@ export function createContainerLifecycleService(
               [CANARYFORGE_PROJECT_LABEL]: release.project.slug,
               [CANARYFORGE_RELEASE_ID_LABEL]: release.id,
               [CANARYFORGE_VERSION_LABEL]: release.version,
+              [CANARYFORGE_TRACK_LABEL]: release.track.toLowerCase(),
             },
             HostConfig: {
               NetworkMode: network.name,

@@ -181,6 +181,10 @@ export function registerCanaryRoutes(
             quarantinedReleaseId: result.quarantinedReleaseId,
             webhookDelivered: result.webhookDelivered,
             webhookAttempts: result.webhookAttempts,
+            proxySynced: result.proxySynced,
+            ...(result.proxySyncError !== undefined
+              ? { proxySyncError: result.proxySyncError }
+              : {}),
           },
         };
       },

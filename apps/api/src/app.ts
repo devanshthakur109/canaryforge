@@ -274,6 +274,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       prisma: options.prisma,
       jwtService,
       authGuards,
+      ...(options.redis !== undefined ? { redis: options.redis } : {}),
     });
     const secretsService = createSecretsService({
       prisma: options.prisma,

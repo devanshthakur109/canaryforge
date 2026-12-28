@@ -25,6 +25,7 @@ import {
   ReleaseTrack,
 } from './db/prisma.js';
 import { connectRedis, createRedisClient, disconnectRedis } from './db/redis.js';
+import { acquireRedisLock } from './db/redis-lock.js';
 import { PROXY_ROUTES_HASH_KEY } from './proxy-sync/publisher.js';
 import { createTelemetryAggregator, PROXY_TELEMETRY_HASH_KEY } from './telemetry/aggregator.js';
 import type { DockerStatsPollerInstance } from './telemetry/docker-stats.js';
@@ -516,6 +517,93 @@ describe('Sub-Second Auto-Rollback, v2 Quarantine & Incident Post-Mortem (apps/a
       expect(detailBody.data.timeline.length).toBeGreaterThanOrEqual(4);
     } finally {
       await app.close();
+    }
+  });
+
+  it('coalesces concurrent rollbacks, enforces Redis lock ownership, and honestly records proxy sync failures', async () => {
+    await connectRedis(redis);
+
+    // Distributed lock safety: stale/different holder cannot delete active lock
+    const lockKey = `canaryforge:test:lock:${randomUUID().slice(0, 8)}`;
+    const firstLock = await acquireRedisLock(redis, lockKey, 5_000);
+    const secondLock = await acquireRedisLock(redis, lockKey, 5_000);
+    expect(firstLock.acquired).toBe(true);
+    expect(secondLock.acquired).toBe(false);
+    await secondLock.release();
+    expect(await redis.get(lockKey)).toBe(firstLock.token);
+    await firstLock.release();
+    expect(await redis.get(lockKey)).toBeNull();
+
+    // Concurrent executeRollback calls create only 1 Incident and 1 webhook delivery
+    const hook = await startWebhookTarget(() => 200);
+    try {
+      const f1 = await seedFixture();
+      const engine = createRollbackEngine({
+        prisma,
+        redis,
+        webhookSigningSecret: SIGNING_SECRET,
+        webhookBaseBackoffMs: 10,
+      });
+
+      const [r1, r2] = await Promise.all([
+        engine.executeRollback({
+          projectId: f1.projectId,
+          triggerType: 'MANUAL_EMERGENCY',
+          actorUserId: f1.admin.id,
+          webhookUrl: hook.url,
+        }),
+        engine.executeRollback({
+          projectId: f1.projectId,
+          triggerType: 'MANUAL_EMERGENCY',
+          actorUserId: f1.admin.id,
+          webhookUrl: hook.url,
+        }),
+      ]);
+
+      expect(r1.incident.id).toBe(r2.incident.id);
+      expect(r1.proxySynced).toBe(true);
+      expect(hook.getAttemptCount()).toBe(1);
+      expect(await prisma.incident.count({ where: { projectId: f1.projectId } })).toBe(1);
+
+      // Failed Redis proxy sync retries once and records proxySynced: false honestly
+      const f2 = await seedFixture();
+      let syncAttempts = 0;
+      const failingSyncEngine = createRollbackEngine({
+        prisma,
+        redis,
+        webhookSigningSecret: SIGNING_SECRET,
+        webhookBaseBackoffMs: 10,
+        syncRouteFn: () => {
+          syncAttempts += 1;
+          return Promise.resolve({
+            ok: false,
+            action: 'ERROR',
+            projectId: f2.projectId,
+            error: 'Redis connection refused',
+          });
+        },
+      });
+
+      const res = await failingSyncEngine.executeRollback({
+        projectId: f2.projectId,
+        triggerType: 'MANUAL_EMERGENCY',
+        actorUserId: f2.admin.id,
+        webhookUrl: hook.url,
+      });
+      expect(syncAttempts).toBe(2);
+      expect(res.proxySynced).toBe(false);
+      expect(res.proxySyncError).toBe('Redis connection refused');
+      const snapshot = res.incident.metricsSnapshot as {
+        proxySynced?: boolean;
+        proxySyncError?: string;
+      };
+      expect(snapshot.proxySynced).toBe(false);
+      expect(snapshot.proxySyncError).toBe('Redis connection refused');
+      const phases = (res.incident.timeline as { phase: string }[]).map((e) => e.phase);
+      expect(phases).toContain('PROXY_SYNC_FAILED');
+      expect(phases).not.toContain('TRAFFIC_SHIFTED');
+    } finally {
+      await hook.close();
     }
   });
 });

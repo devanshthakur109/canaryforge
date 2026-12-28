@@ -90,13 +90,29 @@ function toEpochSecond(timestamp: number | string | undefined): number {
   return Math.floor(Date.now() / 1000);
 }
 
-function computePercentile(sortedSamples: readonly number[], percentile: number): number {
-  if (sortedSamples.length === 0) {
+interface WeightedSample {
+  readonly value: number;
+  readonly weight: number;
+}
+
+function computeWeightedPercentile(
+  sortedSamples: readonly WeightedSample[],
+  percentile: number,
+  totalWeight: number,
+): number {
+  if (sortedSamples.length === 0 || totalWeight <= 0) {
     return 0;
   }
-  const rank = Math.ceil((percentile / 100) * sortedSamples.length) - 1;
-  const idx = Math.min(Math.max(rank, 0), sortedSamples.length - 1);
-  return round2(sortedSamples[idx] ?? 0);
+  const target = (percentile / 100) * totalWeight;
+  let cumulative = 0;
+  for (const sample of sortedSamples) {
+    cumulative += sample.weight;
+    if (cumulative >= target) {
+      return round2(sample.value);
+    }
+  }
+  const last = sortedSamples[sortedSamples.length - 1];
+  return round2(last?.value ?? 0);
 }
 
 function emptyVersionMetrics(version: TargetVersion, windowSeconds: number): ProxyVersionMetrics {
@@ -210,7 +226,8 @@ export class SlidingWindowMetrics {
     let error4xxCount = 0;
     let error5xxCount = 0;
     let earliestActiveSec: number | undefined;
-    const samples: number[] = [];
+    let totalSampleWeight = 0;
+    const weightedSamples: WeightedSample[] = [];
 
     for (const bucket of series.buckets) {
       if (bucket.epochSecond < cutoffSec || bucket.epochSecond > nowSec) {
@@ -225,8 +242,12 @@ export class SlidingWindowMetrics {
       totalRequests += bucket.totalRequests;
       error4xxCount += bucket.error4xxCount;
       error5xxCount += bucket.error5xxCount;
-      for (const sample of bucket.samples) {
-        samples.push(sample);
+      if (bucket.samples.length > 0) {
+        const sampleWeight = bucket.totalRequests / bucket.samples.length;
+        for (const sample of bucket.samples) {
+          weightedSamples.push({ value: sample, weight: sampleWeight });
+        }
+        totalSampleWeight += bucket.totalRequests;
       }
     }
 
@@ -238,7 +259,7 @@ export class SlidingWindowMetrics {
       this.windowSeconds,
       Math.max(1, nowSec - earliestActiveSec + 1),
     );
-    samples.sort((a, b) => a - b);
+    weightedSamples.sort((a, b) => a.value - b.value);
 
     return {
       version,
@@ -248,9 +269,9 @@ export class SlidingWindowMetrics {
       error5xxCount,
       error4xxPct: round2((error4xxCount / totalRequests) * 100),
       error5xxPct: round2((error5xxCount / totalRequests) * 100),
-      p50Ms: computePercentile(samples, 50),
-      p95Ms: computePercentile(samples, 95),
-      p99Ms: computePercentile(samples, 99),
+      p50Ms: computeWeightedPercentile(weightedSamples, 50, totalSampleWeight),
+      p95Ms: computeWeightedPercentile(weightedSamples, 95, totalSampleWeight),
+      p99Ms: computeWeightedPercentile(weightedSamples, 99, totalSampleWeight),
       windowSeconds: this.windowSeconds,
     };
   }
@@ -295,6 +316,38 @@ export class SlidingWindowMetrics {
       total += bucket.samples.length;
     }
     return total;
+  }
+
+  public removeProject(projectSlug: string): boolean {
+    return this.projects.delete(projectSlug);
+  }
+
+  public pruneStaleProjects(
+    nowMs: number = Date.now(),
+    maxIdleSeconds: number = this.windowSeconds,
+  ): number {
+    const cutoffSec = Math.floor(nowMs / 1000) - Math.max(1, maxIdleSeconds) + 1;
+    let removed = 0;
+
+    for (const [slug, project] of this.projects.entries()) {
+      let latestEpochSec = -1;
+      for (const bucket of project.v1.buckets) {
+        if (bucket.epochSecond > latestEpochSec) {
+          latestEpochSec = bucket.epochSecond;
+        }
+      }
+      for (const bucket of project.v2.buckets) {
+        if (bucket.epochSecond > latestEpochSec) {
+          latestEpochSec = bucket.epochSecond;
+        }
+      }
+      if (latestEpochSec < cutoffSec) {
+        this.projects.delete(slug);
+        removed += 1;
+      }
+    }
+
+    return removed;
   }
 
   public reset(): void {

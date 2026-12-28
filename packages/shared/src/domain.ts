@@ -301,6 +301,7 @@ export const incidentTimelinePhaseSchema = z.enum([
   'DETECTED',
   'ROLLBACK_INITIATED',
   'TRAFFIC_SHIFTED',
+  'PROXY_SYNC_FAILED',
   'CANARY_QUARANTINED',
   'WEBHOOK_DISPATCHED',
   'WEBHOOK_FAILED',

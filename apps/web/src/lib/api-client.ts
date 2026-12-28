@@ -16,6 +16,7 @@ import type {
 } from '@canaryforge/shared';
 
 const TOKEN_STORAGE_KEY = 'canaryforge.auth.tokens';
+const CROSS_TAB_REFRESH_LOCK_NAME = 'canaryforge:auth:refresh';
 
 export interface StoredTokens {
   readonly accessToken: string;
@@ -82,6 +83,8 @@ export interface RollbackResponse {
   readonly quarantinedReleaseId: string | null;
   readonly webhookDelivered: boolean;
   readonly webhookAttempts: number;
+  readonly proxySynced?: boolean;
+  readonly proxySyncError?: string;
 }
 
 export interface ContainerStatusDto {
@@ -172,12 +175,34 @@ export interface ChaosControlResponse {
   readonly chaos: unknown;
 }
 
+export interface TelemetryWsUrlOptions {
+  readonly ticket?: string;
+  readonly token?: string;
+  readonly projectSlug?: string;
+  readonly explicitWsBaseUrl?: string;
+}
+
 export function buildTelemetryWsUrl(
   accessToken: string,
   projectSlug?: string,
   explicitWsBaseUrl?: string,
+): string;
+export function buildTelemetryWsUrl(options: TelemetryWsUrlOptions): string;
+export function buildTelemetryWsUrl(
+  accessTokenOrOptions: string | TelemetryWsUrlOptions,
+  projectSlug?: string,
+  explicitWsBaseUrl?: string,
 ): string {
-  const configured = explicitWsBaseUrl ?? readMetaEnv('VITE_WS_BASE_URL');
+  const opts: TelemetryWsUrlOptions =
+    typeof accessTokenOrOptions === 'string'
+      ? {
+          token: accessTokenOrOptions,
+          ...(projectSlug !== undefined ? { projectSlug } : {}),
+          ...(explicitWsBaseUrl !== undefined ? { explicitWsBaseUrl } : {}),
+        }
+      : accessTokenOrOptions;
+
+  const configured = opts.explicitWsBaseUrl ?? readMetaEnv('VITE_WS_BASE_URL');
   let origin: string;
   if (configured !== undefined && configured.trim().length > 0) {
     origin = configured.trim().replace(/\/$/, '');
@@ -188,9 +213,13 @@ export function buildTelemetryWsUrl(
     origin = 'ws://127.0.0.1:4000';
   }
   const url = new URL(`${origin}/ws/telemetry`);
-  url.searchParams.set('token', accessToken);
-  if (projectSlug !== undefined && projectSlug.trim().length > 0) {
-    url.searchParams.set('project', projectSlug.trim());
+  if (opts.ticket !== undefined && opts.ticket.trim().length > 0) {
+    url.searchParams.set('ticket', opts.ticket.trim());
+  } else if (opts.token !== undefined && opts.token.trim().length > 0) {
+    url.searchParams.set('token', opts.token.trim());
+  }
+  if (opts.projectSlug !== undefined && opts.projectSlug.trim().length > 0) {
+    url.searchParams.set('project', opts.projectSlug.trim());
   }
   return url.toString();
 }
@@ -291,10 +320,7 @@ export function createApiClient(options: CreateApiClientOptions = {}) {
   let refreshInFlight: Promise<AuthTokens | null> | null = null;
   let onAuthFailure: (() => void) | null = null;
 
-  const loadTokens = (): StoredTokens | null => {
-    if (tokens !== null) {
-      return tokens;
-    }
+  const readStoredTokens = (): StoredTokens | null => {
     if (storage === null) {
       return null;
     }
@@ -305,13 +331,23 @@ export function createApiClient(options: CreateApiClientOptions = {}) {
       }
       const parsed = JSON.parse(raw) as Partial<StoredTokens>;
       if (typeof parsed.accessToken === 'string' && typeof parsed.refreshToken === 'string') {
-        tokens = { accessToken: parsed.accessToken, refreshToken: parsed.refreshToken };
-        return tokens;
+        return { accessToken: parsed.accessToken, refreshToken: parsed.refreshToken };
       }
     } catch {
       return null;
     }
     return null;
+  };
+
+  const loadTokens = (): StoredTokens | null => {
+    if (tokens !== null) {
+      return tokens;
+    }
+    const stored = readStoredTokens();
+    if (stored !== null) {
+      tokens = stored;
+    }
+    return stored;
   };
 
   const setTokens = (next: StoredTokens | null): void => {
@@ -335,6 +371,21 @@ export function createApiClient(options: CreateApiClientOptions = {}) {
     onAuthFailure?.();
   };
 
+  const withCrossTabRefreshLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (typeof navigator !== 'undefined') {
+      const locksCandidate: unknown = (navigator as { readonly locks?: unknown }).locks;
+      if (
+        typeof locksCandidate === 'object' &&
+        locksCandidate !== null &&
+        'request' in locksCandidate &&
+        typeof (locksCandidate as { readonly request?: unknown }).request === 'function'
+      ) {
+        return (locksCandidate as LockManager).request(CROSS_TAB_REFRESH_LOCK_NAME, fn);
+      }
+    }
+    return fn();
+  };
+
   const refreshTokensSingleFlight = async (): Promise<AuthTokens | null> => {
     if (refreshInFlight !== null) {
       return refreshInFlight;
@@ -343,13 +394,28 @@ export function createApiClient(options: CreateApiClientOptions = {}) {
     if (current === null) {
       return null;
     }
+    const failingRefreshToken = current.refreshToken;
 
-    const work = (async (): Promise<AuthTokens | null> => {
+    const work = withCrossTabRefreshLock(async (): Promise<AuthTokens | null> => {
       try {
+        // Re-read persistent storage inside the cross-tab lock: if another tab already rotated
+        // the refresh token, reuse it directly instead of tripping replay protection.
+        const latestStored = readStoredTokens();
+        if (latestStored !== null && latestStored.refreshToken !== failingRefreshToken) {
+          tokens = latestStored;
+          return {
+            accessToken: latestStored.accessToken,
+            refreshToken: latestStored.refreshToken,
+            tokenType: 'Bearer',
+            expiresIn: 900,
+          };
+        }
+
+        const refreshTokenToUse = latestStored?.refreshToken ?? failingRefreshToken;
         const response = await fetchFn(`${baseUrl}/api/v1/auth/refresh`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ refreshToken: current.refreshToken }),
+          body: JSON.stringify({ refreshToken: refreshTokenToUse }),
         });
         if (!response.ok) {
           clearAuthAndNotify();
@@ -377,7 +443,7 @@ export function createApiClient(options: CreateApiClientOptions = {}) {
       } finally {
         refreshInFlight = null;
       }
-    })();
+    });
 
     refreshInFlight = work;
     return work;
@@ -494,6 +560,10 @@ export function createApiClient(options: CreateApiClientOptions = {}) {
       const result = await request<{ user?: UserPublic } & Partial<UserPublic>>('/api/v1/auth/me');
       return result.user ?? (result as UserPublic);
     },
+    issueWsTicket: () =>
+      request<{ ticket: string; expiresInSeconds: number }>('/api/v1/auth/ws-ticket', {
+        method: 'POST',
+      }),
 
     // Projects
     async listProjects(): Promise<readonly Project[]> {

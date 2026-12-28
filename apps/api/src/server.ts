@@ -75,6 +75,7 @@ async function startServer(): Promise<void> {
   const canaryWatchdog = createCanaryWatchdog({
     prisma,
     stateMachine: canaryStateMachine,
+    redis,
     intervalMs: env.SLO_EVAL_INTERVAL_MS,
   });
 
@@ -126,6 +127,7 @@ async function startServer(): Promise<void> {
     httpServer: app.server,
     aggregator: telemetryAggregator,
     jwtService: createJwtService(env),
+    redis,
     logger: {
       warn: (obj, msg) => {
         app.log.warn(obj, msg);

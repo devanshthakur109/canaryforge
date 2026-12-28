@@ -47,6 +47,7 @@ function timelineDotColor(phase: IncidentTimelineEvent['phase']): string {
     case 'CANARY_QUARANTINED':
       return 'bg-cyan-400';
     case 'WEBHOOK_FAILED':
+    case 'PROXY_SYNC_FAILED':
     case 'ROLLBACK_INITIATED':
     default:
       return 'bg-rose-400';

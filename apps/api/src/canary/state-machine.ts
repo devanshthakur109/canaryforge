@@ -27,6 +27,9 @@ const RUNNABLE_RELEASE_STATUSES: readonly ReleaseStatus[] = [
   ReleaseStatus.PROMOTED,
 ];
 
+export const BREACH_STREAK_KEY_PREFIX = 'canaryforge:canary:breach-streak:';
+const BREACH_STREAK_TTL_SECONDS = 600;
+
 export type CanaryRolloutState = 'IDLE' | 'CANARY_ACTIVE' | 'PAUSED' | 'PROMOTED' | 'ROLLED_BACK';
 
 export interface SloBreachContext {
@@ -240,8 +243,46 @@ export function createCanaryStateMachine(
     ...(upstreamHost !== undefined ? { upstreamHost } : {}),
   };
 
-  const stepStartedAtMs = new Map<string, number>();
   const latestEvaluations = new Map<string, SloEvaluationResult>();
+  const fallbackBreachStreaks = new Map<string, number>();
+
+  const streakKey = (projectId: string): string => `${BREACH_STREAK_KEY_PREFIX}${projectId}`;
+
+  const incrementBreachStreak = async (projectId: string): Promise<number> => {
+    try {
+      const key = streakKey(projectId);
+      const next = await redis.incr(key);
+      await redis.expire(key, BREACH_STREAK_TTL_SECONDS);
+      fallbackBreachStreaks.delete(projectId);
+      return next;
+    } catch (error: unknown) {
+      logger?.warn?.(
+        {
+          projectId,
+          error: error instanceof Error ? error.message : 'Redis breach streak INCR error',
+        },
+        'Redis unavailable for breach streak tracking; falling back to in-memory counter',
+      );
+      const next = (fallbackBreachStreaks.get(projectId) ?? 0) + 1;
+      fallbackBreachStreaks.set(projectId, next);
+      return next;
+    }
+  };
+
+  const resetBreachStreak = async (projectId: string): Promise<void> => {
+    fallbackBreachStreaks.delete(projectId);
+    try {
+      await redis.del(streakKey(projectId));
+    } catch (error: unknown) {
+      logger?.warn?.(
+        {
+          projectId,
+          error: error instanceof Error ? error.message : 'Redis breach streak DEL error',
+        },
+        'Failed to reset breach streak in Redis',
+      );
+    }
+  };
 
   const defaultRollbackHandler: OnSloBreachHandler = async (context) => {
     await prisma.$transaction(async (tx) => {
@@ -281,6 +322,7 @@ export function createCanaryStateMachine(
       });
     });
 
+    await resetBreachStreak(context.projectId);
     await syncProjectRouteToProxy(context.projectId, syncDeps);
   };
 
@@ -296,6 +338,7 @@ export function createCanaryStateMachine(
       readonly mode: TrafficRuleMode;
       readonly canaryState: CanaryState;
       readonly currentStepIndex: number;
+      readonly stepStartedAt: Date;
       readonly configVersion: number;
       readonly updatedAt: Date;
     },
@@ -304,7 +347,6 @@ export function createCanaryStateMachine(
     const currentStep =
       rolloutPolicy.steps[rule.currentStepIndex] ??
       rolloutPolicy.steps[rolloutPolicy.steps.length - 1];
-    const startedMs = stepStartedAtMs.get(projectId) ?? rule.updatedAt.getTime();
     return {
       projectId,
       projectSlug,
@@ -318,7 +360,7 @@ export function createCanaryStateMachine(
       steps: rolloutPolicy.steps,
       stepDurationSeconds: currentStep?.holdSeconds ?? 30,
       configVersion: rule.configVersion,
-      stepStartedAt: new Date(startedMs).toISOString(),
+      stepStartedAt: rule.stepStartedAt.toISOString(),
       latestSlo: latestEvaluations.get(projectId) ?? null,
       updatedAt: rule.updatedAt.toISOString(),
     };
@@ -365,6 +407,7 @@ export function createCanaryStateMachine(
       initialCanaryWeight >= 100 ? TrafficRuleMode.MANUAL : TrafficRuleMode.AUTO_CANARY;
     const actor = await resolveActor(prisma, actorUserId);
 
+    const startedAt = new Date();
     const updatedRule = await prisma.$transaction(async (tx) => {
       const rule = await tx.trafficRule.upsert({
         where: { projectId: project.id },
@@ -375,6 +418,7 @@ export function createCanaryStateMachine(
           mode: initialMode,
           canaryState: initialDbState,
           currentStepIndex: 0,
+          stepStartedAt: startedAt,
           configVersion: 1,
         },
         update: {
@@ -383,6 +427,7 @@ export function createCanaryStateMachine(
           mode: initialMode,
           canaryState: initialDbState,
           currentStepIndex: 0,
+          stepStartedAt: startedAt,
           configVersion: { increment: 1 },
         },
       });
@@ -420,7 +465,7 @@ export function createCanaryStateMachine(
       return rule;
     });
 
-    stepStartedAtMs.set(project.id, updatedRule.updatedAt.getTime());
+    await resetBreachStreak(project.id);
     await syncProjectRouteToProxy(project.id, syncDeps);
     return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
   };
@@ -456,7 +501,34 @@ export function createCanaryStateMachine(
     latestEvaluations.set(project.id, evaluation);
 
     if (evaluation.breached) {
-      stepStartedAtMs.delete(project.id);
+      const streak = await incrementBreachStreak(project.id);
+      if (streak < sloPolicy.consecutiveBreaches) {
+        return {
+          action: 'HOLDING',
+          projectId: project.id,
+          state: 'CANARY_ACTIVE',
+          stableWeight: rule.stableWeight,
+          canaryWeight: rule.canaryWeight,
+          currentStepIndex: rule.currentStepIndex,
+          evaluation,
+          reason: `Breach streak ${String(streak)}/${String(sloPolicy.consecutiveBreaches)}; awaiting consecutive threshold`,
+        };
+      }
+
+      if (!rolloutPolicy.autoRollback) {
+        return {
+          action: 'HOLDING',
+          projectId: project.id,
+          state: 'CANARY_ACTIVE',
+          stableWeight: rule.stableWeight,
+          canaryWeight: rule.canaryWeight,
+          currentStepIndex: rule.currentStepIndex,
+          evaluation,
+          reason: 'SLO breached; autoRollback disabled (awaiting manual action)',
+        };
+      }
+
+      await resetBreachStreak(project.id);
       await onSloBreach({
         projectId: project.id,
         projectSlug: project.slug,
@@ -478,7 +550,8 @@ export function createCanaryStateMachine(
       };
     }
 
-    const stepStartMs = stepStartedAtMs.get(project.id) ?? rule.updatedAt.getTime();
+    await resetBreachStreak(project.id);
+    const stepStartMs = rule.stepStartedAt.getTime();
     const currentStep =
       rolloutPolicy.steps[rule.currentStepIndex] ??
       rolloutPolicy.steps[rolloutPolicy.steps.length - 1];
@@ -557,7 +630,7 @@ export function createCanaryStateMachine(
         });
       });
 
-      stepStartedAtMs.delete(project.id);
+      await resetBreachStreak(project.id);
       await syncProjectRouteToProxy(project.id, syncDeps);
       return {
         action: 'PROMOTED',
@@ -572,6 +645,7 @@ export function createCanaryStateMachine(
 
     const nextCanaryWeight = nextStep.weight;
     const nextStableWeight = 100 - nextCanaryWeight;
+    const nextStepStartedAt = new Date(nowMs);
     await prisma.$transaction(async (tx) => {
       const updateRes = await tx.trafficRule.updateMany({
         where: { projectId: project.id, canaryState: CanaryState.RAMPING },
@@ -579,6 +653,7 @@ export function createCanaryStateMachine(
           stableWeight: nextStableWeight,
           canaryWeight: nextCanaryWeight,
           currentStepIndex: nextIndex,
+          stepStartedAt: nextStepStartedAt,
           configVersion: { increment: 1 },
         },
       });
@@ -605,7 +680,6 @@ export function createCanaryStateMachine(
       });
     });
 
-    stepStartedAtMs.set(project.id, nowMs);
     await syncProjectRouteToProxy(project.id, syncDeps);
     return {
       action: 'ADVANCED',
@@ -674,7 +748,7 @@ export function createCanaryStateMachine(
       return rule;
     });
 
-    stepStartedAtMs.delete(project.id);
+    await resetBreachStreak(project.id);
     await syncProjectRouteToProxy(project.id, syncDeps);
     return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
   };
@@ -716,6 +790,7 @@ export function createCanaryStateMachine(
       return rule;
     });
 
+    await resetBreachStreak(project.id);
     await syncProjectRouteToProxy(project.id, syncDeps);
     return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
   };
@@ -730,12 +805,14 @@ export function createCanaryStateMachine(
     }
 
     const actor = await resolveActor(prisma, actorUserId);
+    const resumedAt = new Date();
     const updatedRule = await prisma.$transaction(async (tx) => {
       const rule = await tx.trafficRule.update({
         where: { projectId: project.id },
         data: {
           canaryState: CanaryState.RAMPING,
           mode: TrafficRuleMode.AUTO_CANARY,
+          stepStartedAt: resumedAt,
           configVersion: { increment: 1 },
         },
       });
@@ -757,7 +834,7 @@ export function createCanaryStateMachine(
       return rule;
     });
 
-    stepStartedAtMs.set(project.id, updatedRule.updatedAt.getTime());
+    await resetBreachStreak(project.id);
     await syncProjectRouteToProxy(project.id, syncDeps);
     return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
   };
@@ -796,6 +873,7 @@ export function createCanaryStateMachine(
           : CanaryState.RAMPING;
     const actor = await resolveActor(prisma, actorUserId);
 
+    const changedAt = new Date();
     const updatedRule = await prisma.$transaction(async (tx) => {
       const rule = await tx.trafficRule.upsert({
         where: { projectId: project.id },
@@ -806,6 +884,7 @@ export function createCanaryStateMachine(
           mode: TrafficRuleMode.MANUAL,
           canaryState: nextState,
           currentStepIndex: 0,
+          stepStartedAt: changedAt,
           configVersion: 1,
         },
         update: {
@@ -813,6 +892,7 @@ export function createCanaryStateMachine(
           canaryWeight: v2Weight,
           mode: TrafficRuleMode.MANUAL,
           canaryState: nextState,
+          stepStartedAt: changedAt,
           configVersion: { increment: 1 },
         },
       });
@@ -840,7 +920,7 @@ export function createCanaryStateMachine(
       return rule;
     });
 
-    stepStartedAtMs.set(project.id, updatedRule.updatedAt.getTime());
+    await resetBreachStreak(project.id);
     await syncProjectRouteToProxy(project.id, syncDeps);
     return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
   };

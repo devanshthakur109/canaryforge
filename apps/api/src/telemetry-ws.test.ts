@@ -7,6 +7,9 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { buildApp } from './app.js';
 import { createJwtService } from './auth/jwt.js';
+import { registerAuthRoutes } from './auth/routes.js';
+import { createAuthGuards } from './auth/guards.js';
+import { getPrismaClient } from './db/prisma.js';
 import { connectRedis, createRedisClient, disconnectRedis } from './db/redis.js';
 import {
   createTelemetryAggregator,
@@ -330,6 +333,7 @@ describe('Prometheus /metrics & WebSocket /ws/telemetry (apps/api/src/telemetry)
       httpServer: app.server,
       aggregator,
       jwtService,
+      redis,
       broadcastIntervalMs: 80,
       heartbeatIntervalMs: 120,
     });
@@ -395,5 +399,80 @@ describe('Prometheus /metrics & WebSocket /ws/telemetry (apps/api/src/telemetry)
       await app.close();
     }
     expect(broadcaster.getConnectedClientCount()).toBe(0);
+  });
+
+  it('issues single-use Redis WebSocket tickets and rejects replayed tickets with 401', async () => {
+    await connectRedis(redis);
+    const slug = `ws-ticket-${randomUUID().slice(0, 8)}`;
+    seededSlugs.push(slug);
+    await seedProjectTelemetry(redis, slug, 25, 5);
+
+    const aggregator = createTelemetryAggregator({
+      redis,
+      dockerStatsPoller: createStubDockerStatsPoller(),
+    });
+    const app = await buildApp({
+      env,
+      telemetryAggregator: aggregator,
+      checkDatabase: () => Promise.resolve({ ok: true, latencyMs: 1 }),
+      checkRedis: () => Promise.resolve({ ok: true, latencyMs: 1 }),
+    });
+    registerAuthRoutes(app, {
+      prisma: getPrismaClient(),
+      jwtService,
+      authGuards: createAuthGuards(jwtService),
+      redis,
+    });
+    const broadcaster = attachTelemetryWsBroadcaster({
+      httpServer: app.server,
+      aggregator,
+      jwtService,
+      redis,
+      broadcastIntervalMs: 100,
+      heartbeatIntervalMs: 15_000,
+    });
+
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address() as AddressInfo;
+    const baseWsUrl = `ws://127.0.0.1:${String(addr.port)}${TELEMETRY_WS_PATH}`;
+    const access = await jwtService.signAccessToken({
+      userId: randomUUID(),
+      email: 'ticket-ops@canaryforge.local',
+      role: 'ADMIN',
+    });
+
+    try {
+      const unauthRes = await app.inject({ method: 'POST', url: '/api/v1/auth/ws-ticket' });
+      expect(unauthRes.statusCode).toBe(401);
+
+      const ticketRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/ws-ticket',
+        headers: { Authorization: `Bearer ${access.token}` },
+      });
+      expect(ticketRes.statusCode).toBe(200);
+      const { ticket, expiresInSeconds } = JSON.parse(ticketRes.body) as {
+        ticket: string;
+        expiresInSeconds: number;
+      };
+      expect(ticket.length).toBeGreaterThanOrEqual(32);
+      expect(expiresInSeconds).toBe(30);
+
+      // First use succeeds
+      const ws = new WebSocket(`${baseWsUrl}?ticket=${encodeURIComponent(ticket)}&project=${slug}`);
+      await waitForOpen(ws);
+      const snapshot = await waitForMessage(ws);
+      expect(snapshot.projects.map((p) => p.projectSlug)).toEqual([slug]);
+      ws.close();
+      await waitForClose(ws);
+
+      // Replay of the exact same ticket MUST be rejected with 401
+      await expectUpgradeRejected401(
+        `${baseWsUrl}?ticket=${encodeURIComponent(ticket)}&project=${slug}`,
+      );
+    } finally {
+      await broadcaster.close();
+      await app.close();
+    }
   });
 });

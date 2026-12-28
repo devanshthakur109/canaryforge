@@ -208,6 +208,7 @@ model TrafficRule {
   stickyCookieName String          @default("cf_canary_track") @map("sticky_cookie_name")
   stickyTtlSeconds Int             @default(3600) @map("sticky_ttl_seconds")
   currentStepIndex Int             @default(0) @map("current_step_index")
+  stepStartedAt    DateTime        @default(now()) @map("step_started_at")
   configVersion    Int             @default(1) @map("config_version")
   updatedAt        DateTime        @updatedAt @map("updated_at")
 

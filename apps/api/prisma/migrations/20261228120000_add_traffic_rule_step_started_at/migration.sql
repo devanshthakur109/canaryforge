@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE "traffic_rules" ADD COLUMN "step_started_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;

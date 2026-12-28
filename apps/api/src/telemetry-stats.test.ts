@@ -6,7 +6,11 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { connectRedis, createRedisClient, disconnectRedis } from './db/redis.js';
 import { getDockerClient } from './docker/client.js';
 import { createTelemetryAggregator, PROXY_TELEMETRY_HASH_KEY } from './telemetry/aggregator.js';
-import { createDockerStatsPoller, parseDockerContainerStats } from './telemetry/docker-stats.js';
+import {
+  createDockerStatsPoller,
+  parseDockerContainerStats,
+  resolveTrack,
+} from './telemetry/docker-stats.js';
 
 function loadLocalEnv(): void {
   const envPath = path.resolve(import.meta.dirname, '../../..', '.env');
@@ -93,6 +97,20 @@ describe('Docker Stats Poller & Telemetry Aggregator (apps/api/src/telemetry)', 
     expect(clampedParsed.memoryMb).toBe(0);
     expect(clampedParsed.memoryPct).toBe(0);
     expect(Number.isNaN(clampedParsed.cpuPct)).toBe(false);
+  });
+
+  it('resolves v1/v2 tracks from explicit canaryforge.track label and semver version fallbacks', () => {
+    expect(resolveTrack({ 'canaryforge.track': 'V1', 'canaryforge.version': 'v2.0.0' })).toBe('v1');
+    expect(resolveTrack({ 'canaryforge.track': 'v2', 'canaryforge.version': '1.0.0' })).toBe('v2');
+    expect(resolveTrack({ 'canaryforge.version': 'v1.0.0' })).toBe('v1');
+    expect(resolveTrack({ 'canaryforge.version': 'v2.0.0' })).toBe('v2');
+    expect(resolveTrack({ 'canaryforge.version': 'v1-rc1' })).toBe('v1');
+    expect(resolveTrack({ 'canaryforge.version': 'v2_canary' })).toBe('v2');
+    expect(resolveTrack({ 'canaryforge.version': 'v1' })).toBe('v1');
+    expect(resolveTrack({ 'canaryforge.version': 'V2' })).toBe('v2');
+    expect(resolveTrack({ 'canaryforge.version': 'v10.0.0' })).toBeNull();
+    expect(resolveTrack({ 'canaryforge.version': 'alpha' })).toBeNull();
+    expect(resolveTrack({})).toBeNull();
   });
 
   it('merges live managed container CPU/RAM with Redis proxy telemetry cleanly', async () => {

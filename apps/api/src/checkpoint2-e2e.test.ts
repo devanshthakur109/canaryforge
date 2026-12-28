@@ -261,7 +261,7 @@ describe('Checkpoint 2 Full Live Chaos -> Auto-Rollback E2E', () => {
           })
           .then(() => undefined),
     });
-    const watchdog = createCanaryWatchdog({ prisma, stateMachine, intervalMs: 500 });
+    const watchdog = createCanaryWatchdog({ prisma, stateMachine, redis, intervalMs: 500 });
 
     const app = await buildApp({
       env: baseEnv,
@@ -281,6 +281,7 @@ describe('Checkpoint 2 Full Live Chaos -> Auto-Rollback E2E', () => {
       httpServer: app.server,
       aggregator: telemetryAggregator,
       jwtService: createJwtService(baseEnv),
+      redis,
       broadcastIntervalMs: 500,
       heartbeatIntervalMs: 10_000,
     });

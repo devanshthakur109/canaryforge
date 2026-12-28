@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   loginRequestSchema,
   logoutRequestSchema,
@@ -8,16 +8,21 @@ import {
   type UserPublic,
 } from '@canaryforge/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { Redis } from 'ioredis';
 import { AuditAction, Prisma, UserRole, type PrismaClient } from '../db/prisma.js';
 import { AppError } from '../errors/app-error.js';
 import { extractBearerToken, type AuthGuards } from './guards.js';
 import { hashTokenSha256, type JwtService } from './jwt.js';
 import { DUMMY_PASSWORD_HASH, hashPassword, verifyPassword } from './password.js';
 
+export const WS_TICKET_KEY_PREFIX = 'canaryforge:ws-ticket:';
+export const WS_TICKET_TTL_SECONDS = 30;
+
 export interface AuthRoutesOptions {
   readonly prisma: PrismaClient;
   readonly jwtService: JwtService;
   readonly authGuards: AuthGuards;
+  readonly redis?: Redis;
 }
 
 interface UserRow {
@@ -128,7 +133,7 @@ async function revokeAllUserSessionsOnReplay(
 }
 
 export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOptions): void {
-  const { prisma, jwtService, authGuards } = options;
+  const { prisma, jwtService, authGuards, redis } = options;
 
   app.post('/api/v1/auth/register', async (request, reply) => {
     const input = registerRequestSchema.parse(request.body);
@@ -393,4 +398,32 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
 
     return reply.code(200).send({ user: toPublicUser(user) });
   });
+
+  if (redis !== undefined) {
+    app.post(
+      '/api/v1/auth/ws-ticket',
+      { preHandler: [authGuards.authenticate] },
+      async (request, reply) => {
+        if (request.user === undefined) {
+          throw AppError.unauthorized('Authentication required');
+        }
+        const ticket = randomBytes(32).toString('base64url');
+        const key = `${WS_TICKET_KEY_PREFIX}${hashTokenSha256(ticket)}`;
+        await redis.set(
+          key,
+          JSON.stringify({
+            userId: request.user.id,
+            email: request.user.email,
+            role: request.user.role,
+          }),
+          'EX',
+          WS_TICKET_TTL_SECONDS,
+        );
+        return reply.code(200).send({
+          ticket,
+          expiresInSeconds: WS_TICKET_TTL_SECONDS,
+        });
+      },
+    );
+  }
 }

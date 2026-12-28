@@ -130,10 +130,21 @@ function sampleTelemetrySnapshot(seq: number) {
 }
 
 function createClientWithMockFetch(role: UserPublic['role']) {
+  let wsTicketSeq = 0;
   const fetchMock = vi.fn<typeof fetch>((input, init) => {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method ?? 'GET').toUpperCase();
+
+    if (url.endsWith('/api/v1/auth/ws-ticket') && method === 'POST') {
+      wsTicketSeq += 1;
+      return Promise.resolve(
+        jsonResponse(200, {
+          ticket: `ticket-${String(wsTicketSeq)}`,
+          expiresInSeconds: 30,
+        }),
+      );
+    }
 
     if (url.endsWith('/api/v1/auth/me')) {
       return Promise.resolve(jsonResponse(200, { user: makeUser(role) }));
@@ -231,33 +242,64 @@ describe('Telemetry Stream, Live Charts & Traffic/Chaos Console (@canaryforge/we
     vi.restoreAllMocks();
   });
 
-  it('connects useTelemetryStream, caps history buffer, and cleans up sockets on unmount', () => {
+  it('connects useTelemetryStream via single-use ticket, caps history buffer, fetches fresh ticket on reconnect, and cleans up sockets on unmount', async () => {
     const builtUrl = buildTelemetryWsUrl('abc', 'checkout-svc', 'ws://localhost:4000');
     expect(builtUrl).toBe('ws://localhost:4000/ws/telemetry?token=abc&project=checkout-svc');
-
-    const { client } = createClientWithMockFetch('ADMIN');
-    const { result, unmount } = renderHook(() =>
-      useTelemetryStream(client, SAMPLE_PROJECT.slug, { maxHistoryPoints: 3 }),
-    );
-
-    expect(MockWebSocket.instances).toHaveLength(1);
-    const ws = MockWebSocket.instances[0];
-    expect(ws).toBeDefined();
-
-    act(() => {
-      ws?.emitOpen();
-      ws?.emitMessage(sampleTelemetrySnapshot(1));
-      ws?.emitMessage(sampleTelemetrySnapshot(2));
-      ws?.emitMessage(sampleTelemetrySnapshot(3));
-      ws?.emitMessage(sampleTelemetrySnapshot(4));
+    const ticketUrl = buildTelemetryWsUrl({
+      ticket: 't-123',
+      projectSlug: 'checkout-svc',
+      explicitWsBaseUrl: 'ws://localhost:4000',
     });
+    expect(ticketUrl).toBe('ws://localhost:4000/ws/telemetry?ticket=t-123&project=checkout-svc');
 
-    expect(result.current.status).toBe('connected');
-    expect(result.current.history).toHaveLength(3);
-    expect(result.current.latest?.v1.totalRequests).toBe(104);
+    vi.useFakeTimers();
+    try {
+      const { client } = createClientWithMockFetch('ADMIN');
+      const { result, unmount } = renderHook(() =>
+        useTelemetryStream(client, SAMPLE_PROJECT.slug, { maxHistoryPoints: 3 }),
+      );
 
-    unmount();
-    expect(ws?.closed).toBe(true);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(MockWebSocket.instances).toHaveLength(1);
+      const ws1 = MockWebSocket.instances[0];
+      expect(ws1?.url).toContain('ticket=ticket-1');
+      expect(ws1?.url).not.toContain('token=');
+
+      act(() => {
+        ws1?.emitOpen();
+        ws1?.emitMessage(sampleTelemetrySnapshot(1));
+        ws1?.emitMessage(sampleTelemetrySnapshot(2));
+        ws1?.emitMessage(sampleTelemetrySnapshot(3));
+        ws1?.emitMessage(sampleTelemetrySnapshot(4));
+      });
+
+      expect(result.current.status).toBe('connected');
+      expect(result.current.history).toHaveLength(3);
+      expect(result.current.latest?.v1.totalRequests).toBe(104);
+
+      // Closing the socket must trigger reconnect using a FRESH ticket (ticket-2)
+      act(() => {
+        ws1?.close();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_100);
+        await Promise.resolve();
+      });
+
+      expect(MockWebSocket.instances).toHaveLength(2);
+      const ws2 = MockWebSocket.instances[1];
+      expect(ws2?.url).toContain('ticket=ticket-2');
+      expect(ws2?.url).not.toContain('ticket-1');
+
+      unmount();
+      expect(ws2?.closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('renders live v1/v2 KPIs and all 4 SVG charts on TelemetryPage', async () => {
@@ -276,6 +318,7 @@ describe('Telemetry Stream, Live Charts & Traffic/Chaos Console (@canaryforge/we
 
     await waitFor(() => {
       expect(screen.getByText(/live telemetry — checkout-svc/i)).toBeInTheDocument();
+      expect(MockWebSocket.instances.length).toBeGreaterThanOrEqual(1);
     });
 
     const ws = MockWebSocket.instances[0];

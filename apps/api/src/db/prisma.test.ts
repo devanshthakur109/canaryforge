@@ -49,10 +49,10 @@ describe('Prisma database layer', () => {
       nodeEnv: 'test',
     });
     const countsAfterFirst = await Promise.all([
-      prisma.user.count(),
-      prisma.project.count(),
-      prisma.trafficRule.count(),
-      prisma.release.count(),
+      prisma.user.count({ where: { email: adminEmail } }),
+      prisma.project.count({ where: { slug: 'demo-service' } }),
+      prisma.trafficRule.count({ where: { projectId: first.demoProjectId } }),
+      prisma.release.count({ where: { projectId: first.demoProjectId } }),
       prisma.auditLog.count({ where: { id: '00000000-0000-4000-8000-000000000001' } }),
     ]);
 
@@ -61,10 +61,10 @@ describe('Prisma database layer', () => {
       nodeEnv: 'test',
     });
     const countsAfterSecond = await Promise.all([
-      prisma.user.count(),
-      prisma.project.count(),
-      prisma.trafficRule.count(),
-      prisma.release.count(),
+      prisma.user.count({ where: { email: adminEmail } }),
+      prisma.project.count({ where: { slug: 'demo-service' } }),
+      prisma.trafficRule.count({ where: { projectId: second.demoProjectId } }),
+      prisma.release.count({ where: { projectId: second.demoProjectId } }),
       prisma.auditLog.count({ where: { id: '00000000-0000-4000-8000-000000000001' } }),
     ]);
 

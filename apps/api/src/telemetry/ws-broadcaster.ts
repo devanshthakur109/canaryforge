@@ -1,8 +1,10 @@
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
+import type { Redis } from 'ioredis';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { z } from 'zod';
-import type { JwtService } from '../auth/jwt.js';
+import { hashTokenSha256, type JwtService } from '../auth/jwt.js';
+import { WS_TICKET_KEY_PREFIX } from '../auth/routes.js';
 import type { AggregatedProjectTelemetry, TelemetryAggregatorInstance } from './aggregator.js';
 
 export const TELEMETRY_WS_PATH = '/ws/telemetry';
@@ -30,6 +32,7 @@ export interface TelemetryWsBroadcasterOptions {
   readonly httpServer: HttpServer;
   readonly aggregator: TelemetryAggregatorInstance;
   readonly jwtService: Pick<JwtService, 'verifyAccessToken'>;
+  readonly redis?: Redis;
   readonly path?: string;
   readonly broadcastIntervalMs?: number;
   readonly heartbeatIntervalMs?: number;
@@ -55,6 +58,17 @@ function parseRequestUrl(req: IncomingMessage): URL | null {
   } catch {
     return null;
   }
+}
+
+const wsTicketPayloadSchema = z.object({
+  userId: z.string().min(1),
+  email: z.string().min(1),
+  role: z.string().min(1),
+});
+
+function extractUpgradeTicket(url: URL): string | undefined {
+  const ticket = url.searchParams.get('ticket')?.trim();
+  return ticket !== undefined && ticket.length > 0 ? ticket : undefined;
 }
 
 function extractUpgradeToken(req: IncomingMessage, url: URL): string | undefined {
@@ -121,7 +135,7 @@ function rawDataToText(data: RawData): string {
 export function attachTelemetryWsBroadcaster(
   options: TelemetryWsBroadcasterOptions,
 ): TelemetryWsBroadcasterInstance {
-  const { httpServer, aggregator, jwtService, logger } = options;
+  const { httpServer, aggregator, jwtService, redis, logger } = options;
   const wsPath = options.path ?? TELEMETRY_WS_PATH;
   const broadcastIntervalMs = options.broadcastIntervalMs ?? DEFAULT_BROADCAST_INTERVAL_MS;
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
@@ -296,17 +310,51 @@ export function attachTelemetryWsBroadcaster(
       return;
     }
 
-    const token = extractUpgradeToken(req, url);
-    if (token === undefined) {
-      rejectUpgrade(socket, 401, 'Unauthorized', 'Missing Bearer token for telemetry WebSocket');
-      return;
-    }
+    const ticket = extractUpgradeTicket(url);
+    if (ticket !== undefined) {
+      if (redis === undefined) {
+        rejectUpgrade(
+          socket,
+          401,
+          'Unauthorized',
+          'WebSocket ticket authentication is not configured',
+        );
+        return;
+      }
+      try {
+        const key = `${WS_TICKET_KEY_PREFIX}${hashTokenSha256(ticket)}`;
+        const rawPayload = await redis.getdel(key);
+        if (rawPayload === null) {
+          rejectUpgrade(
+            socket,
+            401,
+            'Unauthorized',
+            'Invalid, expired, or already-used WebSocket ticket',
+          );
+          return;
+        }
+        const parsed = wsTicketPayloadSchema.safeParse(JSON.parse(rawPayload));
+        if (!parsed.success) {
+          rejectUpgrade(socket, 401, 'Unauthorized', 'Invalid WebSocket ticket payload');
+          return;
+        }
+      } catch {
+        rejectUpgrade(socket, 401, 'Unauthorized', 'Failed to validate WebSocket ticket');
+        return;
+      }
+    } else {
+      const token = extractUpgradeToken(req, url);
+      if (token === undefined) {
+        rejectUpgrade(socket, 401, 'Unauthorized', 'Missing Bearer token for telemetry WebSocket');
+        return;
+      }
 
-    try {
-      await jwtService.verifyAccessToken(token);
-    } catch {
-      rejectUpgrade(socket, 401, 'Unauthorized', 'Invalid or expired access token');
-      return;
+      try {
+        await jwtService.verifyAccessToken(token);
+      } catch {
+        rejectUpgrade(socket, 401, 'Unauthorized', 'Invalid or expired access token');
+        return;
+      }
     }
 
     if (socket.destroyed || isClosing()) {

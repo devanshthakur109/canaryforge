@@ -16,9 +16,15 @@ import {
   type PrismaClient,
   type UserRole,
 } from '../db/prisma.js';
+import { acquireRedisLock } from '../db/redis-lock.js';
 import type { ContainerLifecycleService } from '../docker/lifecycle.js';
 import { AppError } from '../errors/app-error.js';
-import { syncProjectRouteToProxy, type ProxySyncLogger } from '../proxy-sync/publisher.js';
+import {
+  syncProjectRouteToProxy,
+  type ProxySyncDependencies,
+  type ProxySyncLogger,
+  type ProxySyncResult,
+} from '../proxy-sync/publisher.js';
 import type { TelemetryAggregatorInstance } from '../telemetry/aggregator.js';
 import type { SloBreachReasonCode, SloEvaluationResult } from './slo-evaluator.js';
 import type { SloBreachContext } from './state-machine.js';
@@ -31,6 +37,10 @@ const DEFAULT_WEBHOOK_BASE_BACKOFF_MS = 100;
 const DEFAULT_LOG_CAPTURE_TIMEOUT_MS = 2_000;
 const DEFAULT_QUARANTINE_TIMEOUT_MS = 10_000;
 const DEFAULT_LOG_TAIL_LINES = 50;
+const DEFAULT_ROLLBACK_LOCK_TTL_MS = 15_000;
+const PROXY_SYNC_RETRY_DELAY_MS = 100;
+export const ROLLBACK_LOCK_KEY_PREFIX = 'canaryforge:lock:rollback:';
+export const BREACH_STREAK_KEY_PREFIX = 'canaryforge:canary:breach-streak:';
 const RUNNABLE_STATUSES: readonly ReleaseStatus[] = [
   ReleaseStatus.HEALTHY,
   ReleaseStatus.CANARY,
@@ -61,9 +71,14 @@ export interface RollbackEngineOptions {
   readonly webhookBaseBackoffMs?: number;
   readonly logCaptureTimeoutMs?: number;
   readonly quarantineTimeoutMs?: number;
+  readonly lockTtlMs?: number;
   readonly logger?: ProxySyncLogger;
   readonly upstreamHost?: string;
   readonly fetchImpl?: typeof fetch;
+  readonly syncRouteFn?: (
+    projectId: string,
+    deps?: ProxySyncDependencies,
+  ) => Promise<ProxySyncResult>;
 }
 
 export interface RollbackExecutionResult {
@@ -73,6 +88,8 @@ export interface RollbackExecutionResult {
   readonly quarantinedReleaseId: string | null;
   readonly webhookDelivered: boolean;
   readonly webhookAttempts: number;
+  readonly proxySynced: boolean;
+  readonly proxySyncError?: string;
 }
 
 export interface RollbackEngineInstance {
@@ -175,7 +192,10 @@ export function createRollbackEngine(options: RollbackEngineOptions): RollbackEn
   );
   const logCaptureTimeoutMs = options.logCaptureTimeoutMs ?? DEFAULT_LOG_CAPTURE_TIMEOUT_MS;
   const quarantineTimeoutMs = options.quarantineTimeoutMs ?? DEFAULT_QUARANTINE_TIMEOUT_MS;
+  const lockTtlMs = options.lockTtlMs ?? DEFAULT_ROLLBACK_LOCK_TTL_MS;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const syncRouteFn = options.syncRouteFn ?? syncProjectRouteToProxy;
+  const inFlightRollbacks = new Map<string, Promise<RollbackExecutionResult>>();
 
   const syncDeps = {
     prisma,
@@ -200,7 +220,9 @@ export function createRollbackEngine(options: RollbackEngineOptions): RollbackEn
     });
   };
 
-  const executeRollback = async (input: ExecuteRollbackInput): Promise<RollbackExecutionResult> => {
+  const executeRollbackUnlocked = async (
+    input: ExecuteRollbackInput,
+  ): Promise<RollbackExecutionResult> => {
     const startedPerfMs = performance.now();
     const detectedAt = new Date();
     const timeline: IncidentTimelineEvent[] = [];
@@ -310,20 +332,48 @@ export function createRollbackEngine(options: RollbackEngineOptions): RollbackEn
       });
     });
 
-    await syncProjectRouteToProxy(project.id, syncDeps);
+    let syncResult = await syncRouteFn(project.id, syncDeps);
+    if (!syncResult.ok) {
+      await sleep(PROXY_SYNC_RETRY_DELAY_MS);
+      syncResult = await syncRouteFn(project.id, syncDeps);
+    }
+
+    const proxySynced = syncResult.ok;
+    const proxySyncError = syncResult.ok ? undefined : syncResult.error;
     const trafficCutoverMs = round2(performance.now() - startedPerfMs);
     const rolledBackAt = new Date();
-    timeline.push(
-      timelineEvent(
-        'TRAFFIC_SHIFTED',
-        `Proxy cut over to 100% v1 in ${String(trafficCutoverMs)}ms`,
-        {
-          trafficCutoverMs,
-          stableWeight: 100,
-          canaryWeight: 0,
-        },
-      ),
-    );
+
+    // Clear any lingering consecutive breach counter once rollback cutover is recorded.
+    await redis.del(`${BREACH_STREAK_KEY_PREFIX}${project.id}`).catch(() => undefined);
+
+    if (proxySynced) {
+      timeline.push(
+        timelineEvent(
+          'TRAFFIC_SHIFTED',
+          `Proxy cut over to 100% v1 in ${String(trafficCutoverMs)}ms`,
+          {
+            trafficCutoverMs,
+            stableWeight: 100,
+            canaryWeight: 0,
+            proxySynced: true,
+          },
+        ),
+      );
+    } else {
+      timeline.push(
+        timelineEvent(
+          'PROXY_SYNC_FAILED',
+          `DB shifted to 100% v1, but proxy Redis sync failed after retry (${proxySyncError ?? 'unknown error'})`,
+          {
+            trafficCutoverMs,
+            stableWeight: 100,
+            canaryWeight: 0,
+            proxySynced: false,
+            error: proxySyncError ?? 'unknown error',
+          },
+        ),
+      );
+    }
 
     // STEP 2 (Best-effort bounded v2 log capture + container stop & quarantine)
     let v2LogExcerpt: string[] = [];
@@ -449,6 +499,8 @@ export function createRollbackEngine(options: RollbackEngineOptions): RollbackEn
       sampleCount,
       trafficCutoverMs,
       rollbackDurationMs: preWebhookDurationMs,
+      proxySynced,
+      ...(proxySyncError !== undefined ? { proxySyncError } : {}),
       thresholds: input.breachResult?.snapshot.thresholds ?? null,
       v1: v1Snap ?? fallbackTelemetry?.v1 ?? null,
       v2: v2Snap ?? fallbackTelemetry?.v2 ?? null,
@@ -598,16 +650,60 @@ export function createRollbackEngine(options: RollbackEngineOptions): RollbackEn
       quarantinedReleaseId,
       webhookDelivered,
       webhookAttempts,
+      proxySynced,
+      ...(proxySyncError !== undefined ? { proxySyncError } : {}),
     };
   };
 
-  const handleSloBreach = async (context: SloBreachContext): Promise<void> => {
-    await executeRollback({
-      projectId: context.projectId,
-      triggerType: 'AUTO_SLO_BREACH',
-      breachResult: context.evaluation,
-      ...(context.actorUserId !== null ? { actorUserId: context.actorUserId } : {}),
+  const executeRollback = (input: ExecuteRollbackInput): Promise<RollbackExecutionResult> => {
+    const existing = inFlightRollbacks.get(input.projectId);
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    const work = (async (): Promise<RollbackExecutionResult> => {
+      const lock = await acquireRedisLock(
+        redis,
+        `${ROLLBACK_LOCK_KEY_PREFIX}${input.projectId}`,
+        lockTtlMs,
+      );
+      if (!lock.acquired) {
+        throw AppError.conflict(`Rollback is already in progress for project "${input.projectId}"`);
+      }
+      try {
+        return await executeRollbackUnlocked(input);
+      } finally {
+        await lock.release();
+      }
+    })();
+
+    inFlightRollbacks.set(input.projectId, work);
+    void work.finally(() => {
+      if (inFlightRollbacks.get(input.projectId) === work) {
+        inFlightRollbacks.delete(input.projectId);
+      }
     });
+    return work;
+  };
+
+  const handleSloBreach = async (context: SloBreachContext): Promise<void> => {
+    try {
+      await executeRollback({
+        projectId: context.projectId,
+        triggerType: 'AUTO_SLO_BREACH',
+        breachResult: context.evaluation,
+        ...(context.actorUserId !== null ? { actorUserId: context.actorUserId } : {}),
+      });
+    } catch (error: unknown) {
+      if (error instanceof AppError && error.statusCode === 409) {
+        logger?.warn?.(
+          { projectId: context.projectId },
+          'Skipping duplicate SLO breach rollback while another rollback holds the lock',
+        );
+        return;
+      }
+      throw error;
+    }
   };
 
   return {

@@ -1,0 +1,13 @@
+{
+  "name": "@canaryforge/demo-service",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --root ../.. apps/demo-service/src",
+    "start": "node dist/server.js"
+  }
+}

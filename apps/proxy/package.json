@@ -1,0 +1,19 @@
+{
+  "name": "@canaryforge/proxy",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --root ../.. apps/proxy/src/proxy.test.ts",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@canaryforge/shared": "workspace:*",
+    "ioredis": "^6.2.0",
+    "pino": "^9.14.0",
+    "zod": "^4.6.7"
+  }
+}

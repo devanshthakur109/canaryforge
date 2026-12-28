@@ -1,0 +1,290 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  DEVELOPER
+  VIEWER
+}
+
+enum ProjectStatus {
+  IDLE
+  DEPLOYING
+  CANARY_ACTIVE
+  ROLLED_BACK
+  FAILED
+}
+
+enum ReleaseTrack {
+  V1
+  V2
+}
+
+enum ReleaseStatus {
+  PENDING
+  BUILDING
+  BUILT
+  STARTING
+  HEALTHY
+  CANARY
+  PROMOTED
+  QUARANTINED
+  STOPPED
+  FAILED
+}
+
+enum TrafficRuleMode {
+  MANUAL
+  AUTO_CANARY
+  FROZEN
+  ROLLBACK_LOCKED
+}
+
+enum CanaryState {
+  IDLE
+  RAMPING
+  PAUSED
+  PROMOTING
+  PROMOTED
+  ROLLING_BACK
+  ROLLED_BACK
+}
+
+enum IncidentSeverity {
+  WARNING
+  CRITICAL
+}
+
+enum IncidentStatus {
+  OPEN
+  ACKNOWLEDGED
+  RESOLVED
+}
+
+enum IncidentTriggerReason {
+  ERROR_RATE_SLO
+  P95_LATENCY_SLO
+  MEMORY_SLO
+  CPU_SLO
+  HEALTHCHECK_FAILED
+  MANUAL_EMERGENCY
+}
+
+enum AuditAction {
+  AUTH_LOGIN
+  AUTH_REGISTER
+  AUTH_LOGOUT
+  PROJECT_CREATED
+  PROJECT_UPDATED
+  PROJECT_DELETED
+  RELEASE_CREATED
+  RELEASE_DEPLOYED
+  RELEASE_PROMOTED
+  RELEASE_QUARANTINED
+  RELEASE_STOPPED
+  TRAFFIC_RULE_UPDATED
+  EMERGENCY_ROLLBACK
+  SECRET_CREATED
+  SECRET_UPDATED
+  SECRET_DELETED
+  CANARY_CONFIG_VALIDATED
+  CHAOS_UPDATED
+  LOAD_TEST_TRIGGERED
+  INCIDENT_ACKNOWLEDGED
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  name         String
+  passwordHash String   @map("password_hash")
+  role         UserRole @default(VIEWER)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  refreshTokens   RefreshToken[]
+  createdReleases Release[]      @relation("ReleaseCreator")
+  createdSecrets  Secret[]       @relation("SecretCreator")
+  auditLogs       AuditLog[]     @relation("AuditActor")
+
+  @@index([role])
+  @@map("users")
+}
+
+model RefreshToken {
+  id                String    @id @default(uuid()) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  familyId          String    @map("family_id") @db.Uuid
+  tokenHash         String    @unique @map("token_hash")
+  expiresAt         DateTime  @map("expires_at")
+  revokedAt         DateTime? @map("revoked_at")
+  replacedByTokenId String?   @map("replaced_by_token_id") @db.Uuid
+  createdAt         DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+model Project {
+  id                    String        @id @default(uuid()) @db.Uuid
+  name                  String
+  slug                  String        @unique
+  description           String?
+  repoPath              String?       @map("repo_path")
+  containerPort         Int           @default(3000) @map("container_port")
+  healthcheckPath       String        @default("/health") @map("healthcheck_path")
+  status                ProjectStatus @default(IDLE)
+  canaryConfigYaml      String?       @map("canary_config_yaml") @db.Text
+  canaryConfigJson      Json?         @map("canary_config_json")
+  activeStableReleaseId String?       @unique @map("active_stable_release_id") @db.Uuid
+  activeCanaryReleaseId String?       @unique @map("active_canary_release_id") @db.Uuid
+  createdAt             DateTime      @default(now()) @map("created_at")
+  updatedAt             DateTime      @updatedAt @map("updated_at")
+
+  activeStableRelease Release?     @relation("ActiveStableRelease", fields: [activeStableReleaseId], references: [id], onDelete: SetNull)
+  activeCanaryRelease Release?     @relation("ActiveCanaryRelease", fields: [activeCanaryReleaseId], references: [id], onDelete: SetNull)
+  releases            Release[]    @relation("ProjectReleases")
+  trafficRule         TrafficRule?
+  secrets             Secret[]
+  incidents           Incident[]
+
+  @@index([status])
+  @@map("projects")
+}
+
+model Release {
+  id             String        @id @default(uuid()) @db.Uuid
+  projectId      String        @map("project_id") @db.Uuid
+  version        String
+  track          ReleaseTrack  @default(V2)
+  status         ReleaseStatus @default(PENDING)
+  imageTag       String?       @map("image_tag")
+  dockerfilePath String        @default("Dockerfile") @map("dockerfile_path")
+  buildContext   String        @default(".") @map("build_context")
+  containerId    String?       @map("container_id")
+  containerName  String?       @map("container_name")
+  hostPort       Int?          @map("host_port")
+  internalUrl    String?       @map("internal_url")
+  errorMessage   String?       @map("error_message")
+  createdById    String        @map("created_by_id") @db.Uuid
+  startedAt      DateTime?     @map("started_at")
+  promotedAt     DateTime?     @map("promoted_at")
+  stoppedAt      DateTime?     @map("stopped_at")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  project         Project    @relation("ProjectReleases", fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy       User       @relation("ReleaseCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  activeStableFor Project?   @relation("ActiveStableRelease")
+  activeCanaryFor Project?   @relation("ActiveCanaryRelease")
+  incidents       Incident[]
+
+  @@unique([projectId, version])
+  @@index([projectId, status])
+  @@index([projectId, track])
+  @@index([createdById])
+  @@map("releases")
+}
+
+model TrafficRule {
+  id               String          @id @default(uuid()) @db.Uuid
+  projectId        String          @unique @map("project_id") @db.Uuid
+  stableWeight     Int             @default(100) @map("stable_weight")
+  canaryWeight     Int             @default(0) @map("canary_weight")
+  mode             TrafficRuleMode @default(MANUAL)
+  canaryState      CanaryState     @default(IDLE) @map("canary_state")
+  forceHeaderName  String          @default("X-Canary-Force") @map("force_header_name")
+  stickyEnabled    Boolean         @default(true) @map("sticky_enabled")
+  stickyCookieName String          @default("cf_canary_track") @map("sticky_cookie_name")
+  stickyTtlSeconds Int             @default(3600) @map("sticky_ttl_seconds")
+  currentStepIndex Int             @default(0) @map("current_step_index")
+  configVersion    Int             @default(1) @map("config_version")
+  updatedAt        DateTime        @updatedAt @map("updated_at")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([canaryState])
+  @@map("traffic_rules")
+}
+
+model Secret {
+  id          String   @id @default(uuid()) @db.Uuid
+  projectId   String   @map("project_id") @db.Uuid
+  key         String
+  description String?
+  ciphertext  String   @db.Text
+  iv          String
+  authTag     String   @map("auth_tag")
+  keyVersion  Int      @default(1) @map("key_version")
+  version     Int      @default(1)
+  createdById String   @map("created_by_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy User    @relation("SecretCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, key])
+  @@index([projectId])
+  @@index([createdById])
+  @@map("secrets")
+}
+
+model Incident {
+  id               String                @id @default(uuid()) @db.Uuid
+  projectId        String                @map("project_id") @db.Uuid
+  releaseId        String?               @map("release_id") @db.Uuid
+  severity         IncidentSeverity      @default(CRITICAL)
+  status           IncidentStatus        @default(OPEN)
+  triggerReason    IncidentTriggerReason @map("trigger_reason")
+  summary          String
+  rootCause        String?               @map("root_cause")
+  metricsSnapshot  Json                  @map("metrics_snapshot")
+  timeline         Json
+  webhookDelivered Boolean               @default(false) @map("webhook_delivered")
+  webhookAttempts  Int                   @default(0) @map("webhook_attempts")
+  detectedAt       DateTime              @default(now()) @map("detected_at")
+  rolledBackAt     DateTime?             @map("rolled_back_at")
+  resolvedAt       DateTime?             @map("resolved_at")
+  createdAt        DateTime              @default(now()) @map("created_at")
+
+  project Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  release Release? @relation(fields: [releaseId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, detectedAt(sort: Desc)])
+  @@index([status])
+  @@index([releaseId])
+  @@map("incidents")
+}
+
+model AuditLog {
+  id           String      @id @default(uuid()) @db.Uuid
+  actorId      String?     @map("actor_id") @db.Uuid
+  actorEmail   String?     @map("actor_email")
+  actorRole    UserRole?   @map("actor_role")
+  action       AuditAction
+  resourceType String      @map("resource_type")
+  resourceId   String?     @map("resource_id")
+  metadata     Json
+  ipAddress    String?     @map("ip_address")
+  requestId    String?     @map("request_id")
+  createdAt    DateTime    @default(now()) @map("created_at")
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt(sort: Desc)])
+  @@index([actorId])
+  @@index([resourceType, resourceId])
+  @@index([action])
+  @@map("audit_logs")
+}

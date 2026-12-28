@@ -1,0 +1,31 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-ops-canvas: #06090f;
+  --color-ops-surface: #0d1320;
+  --color-ops-panel: #111827;
+  --color-ops-border: #1e293b;
+  --color-ops-v1: #10b981;
+  --color-ops-v2: #22d3ee;
+  --color-ops-warn: #f59e0b;
+  --color-ops-alert: #f43f5e;
+  --font-mono:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
+    monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: var(--color-ops-canvas);
+}
+
+.telemetry-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}

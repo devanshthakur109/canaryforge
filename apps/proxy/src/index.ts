@@ -1,0 +1,68 @@
+export {
+  PROXY_HEALTH_PATH,
+  createProxyServer,
+  type OnRequestCompleteHook,
+  type ProxyListenAddress,
+  type ProxyRequestTelemetryEvent,
+  type ProxyServerInstance,
+  type ProxyServerOptions,
+} from './proxy-server.js';
+export {
+  CANARY_PROJECT_HEADER,
+  CANARY_VERSION_HEADER,
+  formatStickyCookie,
+  parseCookies,
+  resolveProjectFromRequest,
+  selectTargetVersion,
+  type ResolvedProjectRequest,
+  type RoutingDecision,
+  type RoutingHeaders,
+  type RoutingReason,
+  type RoutingRequestMeta,
+  type TargetVersion,
+} from './router.js';
+export {
+  PROXY_ROUTES_HASH_KEY,
+  PROXY_ROUTE_EVENTS_CHANNEL,
+  createRedisRouteSync,
+  proxyRouteEventSchema,
+  type BootstrapResult,
+  type ProxyRouteEvent,
+  type RedisRouteSyncInstance,
+  type RedisRouteSyncOptions,
+  type RouteSyncStatus,
+  type RouteSyncStatusProvider,
+} from './redis-sync.js';
+export {
+  DEFAULT_MAX_SAMPLES_PER_BUCKET,
+  DEFAULT_WINDOW_SECONDS,
+  PROXY_TELEMETRY_PATH,
+  SlidingWindowMetrics,
+  createSlidingWindowMetrics,
+  type ProjectProxyTelemetrySnapshot,
+  type ProxyVersionMetrics,
+  type RequestMetricInput,
+  type SlidingWindowMetricsOptions,
+} from './telemetry/sliding-window.js';
+export {
+  PROXY_TELEMETRY_HASH_KEY,
+  PROXY_TELEMETRY_UPDATES_CHANNEL,
+  createProxyTelemetryPublisher,
+  type ProxyTelemetryPublisherInstance,
+  type ProxyTelemetryPublisherOptions,
+} from './telemetry/redis-publisher.js';
+export {
+  DEFAULT_FORCE_HEADER_NAME,
+  DEFAULT_STICKY_COOKIE_PREFIX,
+  DEFAULT_STICKY_TTL_SECONDS,
+  RoutingTable,
+  RoutingTableValidationError,
+  createRoutingTable,
+  fromProxyRoutingConfig,
+  getDefaultStickyCookieName,
+  projectRouteInputSchema,
+  stickyCookieNameSchema,
+  validateProjectRoute,
+  type ProjectRouteInput,
+  type ProjectRouteSnapshot,
+} from './routing-table.js';

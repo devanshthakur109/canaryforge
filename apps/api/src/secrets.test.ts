@@ -16,7 +16,11 @@ import {
   type PrismaClient,
 } from './db/prisma.js';
 import { SecretDecryptionError, decryptSecret, encryptSecret } from './secrets/crypto.js';
-import { createSecretsService, type SecretsService } from './secrets/service.js';
+import {
+  createSecretsService,
+  isForbiddenSecretKey,
+  type SecretsService,
+} from './secrets/service.js';
 
 const repoRoot = resolve(import.meta.dirname, '../../..');
 
@@ -357,5 +361,23 @@ describe('Secrets Vault API & persistence integration', () => {
     expect(serializedLogs).not.toContain(v2Plain);
     expect(serializedLogs).not.toContain(storedV1.ciphertext);
     expect(serializedLogs).not.toContain(storedV2.ciphertext);
+  });
+
+  it('rejects forbidden container runtime env-var keys with 400 Bad Request', async () => {
+    expect(isForbiddenSecretKey('LD_PRELOAD')).toBe(true);
+    expect(isForbiddenSecretKey('node_options')).toBe(true);
+    expect(isForbiddenSecretKey('DYLD_INSERT_LIBRARIES')).toBe(true);
+    expect(isForbiddenSecretKey('CANARYFORGE_INTERNAL')).toBe(true);
+    expect(isForbiddenSecretKey('STRIPE_API_KEY')).toBe(false);
+
+    for (const forbiddenKey of ['LD_PRELOAD', 'NODE_OPTIONS', 'PATH']) {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/projects/${projectId}/secrets`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { key: forbiddenKey, value: 'malicious-value' },
+      });
+      expect(res.statusCode).toBe(400);
+    }
   });
 });

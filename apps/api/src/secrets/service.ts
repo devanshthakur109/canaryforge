@@ -6,6 +6,45 @@ import { SecretDecryptionError, decryptSecret, encryptSecret } from './crypto.js
 
 export const CURRENT_SECRET_KEY_VERSION = 1;
 
+const FORBIDDEN_SECRET_EXACT_KEYS = new Set([
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'LD_AUDIT',
+  'LD_DEBUG',
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'PATH',
+  'HOME',
+  'SHELL',
+  'IFS',
+  'ENV',
+  'BASH_ENV',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'PERL5OPT',
+  'RUBYOPT',
+  'JAVA_TOOL_OPTIONS',
+  'PORT',
+]);
+
+const FORBIDDEN_SECRET_PREFIXES = ['DYLD_', 'CANARYFORGE_'] as const;
+
+export function isForbiddenSecretKey(key: string): boolean {
+  const normalized = key.trim().toUpperCase();
+  if (FORBIDDEN_SECRET_EXACT_KEYS.has(normalized)) {
+    return true;
+  }
+  return FORBIDDEN_SECRET_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+function assertAllowedSecretKey(key: string): void {
+  if (isForbiddenSecretKey(key)) {
+    throw AppError.badRequest(
+      `Secret key "${key}" is reserved or forbidden because it can hijack container runtime behavior`,
+    );
+  }
+}
+
 export interface SecretsAuditContext {
   readonly actor: AuthenticatedUser;
   readonly ipAddress: string;
@@ -109,6 +148,7 @@ export function createSecretsService(options: SecretsServiceOptions): SecretsSer
     },
 
     async upsertSecret(input: UpsertSecretInput): Promise<UpsertSecretResult> {
+      assertAllowedSecretKey(input.key);
       await assertProjectExists(input.projectId);
 
       const encrypted = encryptSecret(input.value, masterKey, {
@@ -187,6 +227,7 @@ export function createSecretsService(options: SecretsServiceOptions): SecretsSer
     },
 
     async updateSecretByKey(input: UpdateSecretInput): Promise<SecretMetadata> {
+      assertAllowedSecretKey(input.key);
       await assertProjectExists(input.projectId);
 
       const encrypted = encryptSecret(input.value, masterKey, {

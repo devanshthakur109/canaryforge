@@ -52,10 +52,11 @@ export function createJwtService(env: AppEnv): JwtService {
   return {
     async signAccessToken({ userId, email, role }): Promise<SignedToken> {
       const jti = randomUUID();
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowMs = Date.now();
+      const nowSec = Math.floor(nowMs / 1000);
       const expSec = nowSec + env.JWT_ACCESS_TTL_SECONDS;
 
-      const token = await new SignJWT({ email, role, type: 'access' })
+      const token = await new SignJWT({ email, role, type: 'access', iatMs: nowMs })
         .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
         .setSubject(userId)
         .setJti(jti)

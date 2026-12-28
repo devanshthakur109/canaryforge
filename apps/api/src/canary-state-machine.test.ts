@@ -72,6 +72,7 @@ describe('Autonomous Canary State Machine & SLO Watchdog (apps/api/src/canary)',
   const createdUserIds: string[] = [];
 
   const testTelemetryHashKey = `canaryforge:test:telemetry:${randomUUID().slice(0, 8)}`;
+  const testStreakPrefix = `canaryforge:test:breach-streak:${randomUUID().slice(0, 8)}:`;
 
   afterEach(async () => {
     for (const slug of createdSlugs.splice(0)) {
@@ -81,6 +82,7 @@ describe('Autonomous Canary State Machine & SLO Watchdog (apps/api/src/canary)',
     }
     for (const projectId of createdProjectIds.splice(0)) {
       await redis.del(`${BREACH_STREAK_KEY_PREFIX}${projectId}`);
+      await redis.del(`${testStreakPrefix}${projectId}`);
       await prisma.auditLog.deleteMany({ where: { resourceId: projectId } });
       await prisma.project.deleteMany({ where: { id: projectId } });
     }
@@ -291,7 +293,12 @@ describe('Autonomous Canary State Machine & SLO Watchdog (apps/api/src/canary)',
       dockerStatsPoller: createEmptyStatsPoller(),
       hashKey: testTelemetryHashKey,
     });
-    const stateMachine = createCanaryStateMachine({ prisma, redis, telemetryAggregator });
+    const stateMachine = createCanaryStateMachine({
+      prisma,
+      redis,
+      telemetryAggregator,
+      breachStreakKeyPrefix: testStreakPrefix,
+    });
     const watchdog = createCanaryWatchdog({ prisma, stateMachine, intervalMs: 60_000 });
     const app = await buildApp({
       env,
@@ -420,7 +427,12 @@ describe('Autonomous Canary State Machine & SLO Watchdog (apps/api/src/canary)',
       dockerStatsPoller: createEmptyStatsPoller(),
       hashKey: testTelemetryHashKey,
     });
-    const stateMachine = createCanaryStateMachine({ prisma, redis, telemetryAggregator });
+    const stateMachine = createCanaryStateMachine({
+      prisma,
+      redis,
+      telemetryAggregator,
+      breachStreakKeyPrefix: testStreakPrefix,
+    });
     const watchdog = createCanaryWatchdog({ prisma, stateMachine, intervalMs: 60_000 });
 
     await stateMachine.startCanaryRollout(fixture.projectId, fixture.admin.id);
@@ -462,7 +474,12 @@ describe('Autonomous Canary State Machine & SLO Watchdog (apps/api/src/canary)',
 
     // 1. consecutiveBreaches=2: first breach holds, second triggers rollback
     const f1 = await seedCanaryFixture({ holdSeconds: 30, consecutiveBreaches: 2 });
-    const sm1 = createCanaryStateMachine({ prisma, redis, telemetryAggregator });
+    const sm1 = createCanaryStateMachine({
+      prisma,
+      redis,
+      telemetryAggregator,
+      breachStreakKeyPrefix: testStreakPrefix,
+    });
     await sm1.startCanaryRollout(f1.projectId, f1.admin.id);
     await seedTelemetry(
       f1.slug,
@@ -487,7 +504,12 @@ describe('Autonomous Canary State Machine & SLO Watchdog (apps/api/src/canary)',
       consecutiveBreaches: 1,
       autoRollback: false,
     });
-    const sm2 = createCanaryStateMachine({ prisma, redis, telemetryAggregator });
+    const sm2 = createCanaryStateMachine({
+      prisma,
+      redis,
+      telemetryAggregator,
+      breachStreakKeyPrefix: testStreakPrefix,
+    });
     await sm2.startCanaryRollout(f2.projectId, f2.admin.id);
     await seedTelemetry(
       f2.slug,
@@ -502,9 +524,19 @@ describe('Autonomous Canary State Machine & SLO Watchdog (apps/api/src/canary)',
     expect(statusAfterHold.state).toBe('CANARY_ACTIVE');
     expect(statusAfterHold.latestSlo?.breached).toBe(true);
 
+    // Cross-replica check: a brand-new state machine instance reads latestSlo from Redis
+    const sm2Replica = createCanaryStateMachine({ prisma, redis, telemetryAggregator });
+    const replicaStatus = await sm2Replica.getRolloutStatus(f2.projectId);
+    expect(replicaStatus.latestSlo?.breached).toBe(true);
+
     // 3. DB-persisted stepStartedAt survives a brand-new state machine instance (restart simulation)
     const f3 = await seedCanaryFixture({ holdSeconds: 30, consecutiveBreaches: 2 });
-    const sm3a = createCanaryStateMachine({ prisma, redis, telemetryAggregator });
+    const sm3a = createCanaryStateMachine({
+      prisma,
+      redis,
+      telemetryAggregator,
+      breachStreakKeyPrefix: testStreakPrefix,
+    });
     const started = await sm3a.startCanaryRollout(f3.projectId, f3.admin.id);
     const startedMs = Date.parse(started.stepStartedAt);
 
@@ -513,7 +545,12 @@ describe('Autonomous Canary State Machine & SLO Watchdog (apps/api/src/canary)',
       { totalRequests: 200, error5xxPct: 0, p95Ms: 80 },
       { totalRequests: 40, error5xxPct: 0, p95Ms: 90 },
     );
-    const sm3b = createCanaryStateMachine({ prisma, redis, telemetryAggregator });
+    const sm3b = createCanaryStateMachine({
+      prisma,
+      redis,
+      telemetryAggregator,
+      breachStreakKeyPrefix: testStreakPrefix,
+    });
     const reloaded = await sm3b.getRolloutStatus(f3.projectId);
     expect(reloaded.stepStartedAt).toBe(started.stepStartedAt);
 

@@ -6,8 +6,9 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from './app.js';
-import { createJwtService } from './auth/jwt.js';
+import { resolveWebhookSigningSecret } from './secrets/crypto.js';
 import { createMockWebhookStore, MOCK_WEBHOOK_PATH } from './canary/mock-webhook.js';
+import { createJwtService } from './auth/jwt.js';
 import {
   computeWebhookSignature,
   createRollbackEngine,
@@ -292,7 +293,7 @@ describe('Sub-Second Auto-Rollback, v2 Quarantine & Incident Post-Mortem (apps/a
       redis,
       telemetryAggregator,
       defaultWebhookUrl: localWebhookUrl,
-      webhookSigningSecret: SIGNING_SECRET,
+      webhookSigningSecret: resolveWebhookSigningSecret(env),
       webhookBaseBackoffMs: 20,
     });
     const stateMachine = createCanaryStateMachine({
@@ -548,14 +549,12 @@ describe('Sub-Second Auto-Rollback, v2 Quarantine & Incident Post-Mortem (apps/a
       const [r1, r2] = await Promise.all([
         engine.executeRollback({
           projectId: f1.projectId,
-          triggerType: 'MANUAL_EMERGENCY',
-          actorUserId: f1.admin.id,
+          triggerType: 'AUTO_SLO_BREACH',
           webhookUrl: hook.url,
         }),
         engine.executeRollback({
           projectId: f1.projectId,
-          triggerType: 'MANUAL_EMERGENCY',
-          actorUserId: f1.admin.id,
+          triggerType: 'AUTO_SLO_BREACH',
           webhookUrl: hook.url,
         }),
       ]);
@@ -602,6 +601,50 @@ describe('Sub-Second Auto-Rollback, v2 Quarantine & Incident Post-Mortem (apps/a
       const phases = (res.incident.timeline as { phase: string }[]).map((e) => e.phase);
       expect(phases).toContain('PROXY_SYNC_FAILED');
       expect(phases).not.toContain('TRAFFIC_SHIFTED');
+
+      // Manual emergency rollback during an active rollback must reject with 409 (never silently coalesce)
+      const f3 = await seedFixture();
+      let resolveFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((res) => {
+        resolveFetchStarted = res;
+      });
+      let resolveSlowHook!: () => void;
+      const slowHookGate = new Promise<void>((res) => {
+        resolveSlowHook = res;
+      });
+      const slowHook = await startWebhookTarget(() => 200);
+      try {
+        const delayedEngine = createRollbackEngine({
+          prisma,
+          redis,
+          webhookSigningSecret: SIGNING_SECRET,
+          webhookBaseBackoffMs: 10,
+          fetchImpl: async () => {
+            resolveFetchStarted();
+            await slowHookGate;
+            return new Response('ok', { status: 200 });
+          },
+        });
+        const firstAuto = delayedEngine.executeRollback({
+          projectId: f3.projectId,
+          triggerType: 'AUTO_SLO_BREACH',
+          webhookUrl: slowHook.url,
+        });
+        await fetchStarted;
+        await expect(
+          delayedEngine.executeRollback({
+            projectId: f3.projectId,
+            triggerType: 'MANUAL_EMERGENCY',
+            actorUserId: f3.admin.id,
+            webhookUrl: slowHook.url,
+          }),
+        ).rejects.toMatchObject({ statusCode: 409 });
+        resolveSlowHook();
+        await firstAuto;
+      } finally {
+        resolveSlowHook();
+        await slowHook.close();
+      }
     } finally {
       await hook.close();
     }

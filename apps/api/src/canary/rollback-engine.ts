@@ -25,9 +25,10 @@ import {
   type ProxySyncLogger,
   type ProxySyncResult,
 } from '../proxy-sync/publisher.js';
+import { assertSafeEgressUrl } from '../security/ssrf.js';
 import type { TelemetryAggregatorInstance } from '../telemetry/aggregator.js';
 import type { SloBreachReasonCode, SloEvaluationResult } from './slo-evaluator.js';
-import type { SloBreachContext } from './state-machine.js';
+import { PROJECT_TRANSITION_LOCK_PREFIX, type SloBreachContext } from './state-machine.js';
 
 export type RollbackTriggerType = 'AUTO_SLO_BREACH' | 'MANUAL_EMERGENCY';
 
@@ -39,7 +40,7 @@ const DEFAULT_QUARANTINE_TIMEOUT_MS = 10_000;
 const DEFAULT_LOG_TAIL_LINES = 50;
 const DEFAULT_ROLLBACK_LOCK_TTL_MS = 15_000;
 const PROXY_SYNC_RETRY_DELAY_MS = 100;
-export const ROLLBACK_LOCK_KEY_PREFIX = 'canaryforge:lock:rollback:';
+export const ROLLBACK_LOCK_KEY_PREFIX = PROJECT_TRANSITION_LOCK_PREFIX;
 export const BREACH_STREAK_KEY_PREFIX = 'canaryforge:canary:breach-streak:';
 const RUNNABLE_STATUSES: readonly ReleaseStatus[] = [
   ReleaseStatus.HEALTHY,
@@ -72,6 +73,7 @@ export interface RollbackEngineOptions {
   readonly logCaptureTimeoutMs?: number;
   readonly quarantineTimeoutMs?: number;
   readonly lockTtlMs?: number;
+  readonly allowLoopbackWebhook?: boolean;
   readonly logger?: ProxySyncLogger;
   readonly upstreamHost?: string;
   readonly fetchImpl?: typeof fetch;
@@ -193,6 +195,8 @@ export function createRollbackEngine(options: RollbackEngineOptions): RollbackEn
   const logCaptureTimeoutMs = options.logCaptureTimeoutMs ?? DEFAULT_LOG_CAPTURE_TIMEOUT_MS;
   const quarantineTimeoutMs = options.quarantineTimeoutMs ?? DEFAULT_QUARANTINE_TIMEOUT_MS;
   const lockTtlMs = options.lockTtlMs ?? DEFAULT_ROLLBACK_LOCK_TTL_MS;
+  const allowLoopbackWebhook =
+    options.allowLoopbackWebhook ?? process.env['NODE_ENV'] !== 'production';
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const syncRouteFn = options.syncRouteFn ?? syncProjectRouteToProxy;
   const inFlightRollbacks = new Map<string, Promise<RollbackExecutionResult>>();
@@ -578,6 +582,8 @@ export function createRollbackEngine(options: RollbackEngineOptions): RollbackEn
       for (let attempt = 1; attempt <= webhookMaxAttempts; attempt += 1) {
         webhookAttempts = attempt;
         try {
+          // Defense-in-depth SSRF check right before outbound dispatch.
+          await assertSafeEgressUrl(targetWebhookUrl, { allowLoopback: allowLoopbackWebhook });
           const response = await fetchImpl(targetWebhookUrl, {
             method: 'POST',
             headers: {
@@ -658,21 +664,32 @@ export function createRollbackEngine(options: RollbackEngineOptions): RollbackEn
   const executeRollback = (input: ExecuteRollbackInput): Promise<RollbackExecutionResult> => {
     const existing = inFlightRollbacks.get(input.projectId);
     if (existing !== undefined) {
+      if (input.triggerType === 'MANUAL_EMERGENCY') {
+        return Promise.reject(AppError.conflict('Rollback already in progress for this project'));
+      }
       return existing;
     }
 
     const work = (async (): Promise<RollbackExecutionResult> => {
       const lock = await acquireRedisLock(
         redis,
-        `${ROLLBACK_LOCK_KEY_PREFIX}${input.projectId}`,
+        `${PROJECT_TRANSITION_LOCK_PREFIX}${input.projectId}`,
         lockTtlMs,
       );
       if (!lock.acquired) {
-        throw AppError.conflict(`Rollback is already in progress for project "${input.projectId}"`);
+        throw AppError.conflict('Rollback already in progress for this project');
       }
+
+      const renewIntervalMs = Math.max(1_000, Math.floor(lockTtlMs / 3));
+      const renewTimer = setInterval(() => {
+        void lock.extend(lockTtlMs);
+      }, renewIntervalMs);
+      renewTimer.unref();
+
       try {
         return await executeRollbackUnlocked(input);
       } finally {
+        clearInterval(renewTimer);
         await lock.release();
       }
     })();

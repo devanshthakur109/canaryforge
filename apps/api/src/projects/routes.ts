@@ -9,12 +9,14 @@ import { z } from 'zod';
 import type { AuthGuards } from '../auth/guards.js';
 import { UserRole } from '../db/prisma.js';
 import { AppError } from '../errors/app-error.js';
+import { assertSafeEgressUrl } from '../security/ssrf.js';
 import { parseAndValidateCanaryYaml, validateCanaryYamlRequestSchema } from './canary-yaml.js';
 import type { ProjectsService } from './service.js';
 
 export interface ProjectRoutesOptions {
   readonly projectsService: ProjectsService;
   readonly authGuards: AuthGuards;
+  readonly allowLoopbackEgress?: boolean;
 }
 
 const projectIdParamsSchema = z.object({
@@ -27,13 +29,20 @@ const projectIdOrSlugParamsSchema = z.object({
 
 export function registerProjectRoutes(app: FastifyInstance, options: ProjectRoutesOptions): void {
   const { projectsService, authGuards } = options;
+  const allowLoopbackEgress =
+    options.allowLoopbackEgress ?? process.env['NODE_ENV'] !== 'production';
 
   app.post(
     '/api/v1/canary-config/validate',
     { preHandler: [authGuards.authenticate] },
-    (request, reply) => {
+    async (request, reply) => {
       const body = validateCanaryYamlRequestSchema.parse(request.body);
       const config = parseAndValidateCanaryYaml(body.yaml);
+      if (config.notifications?.webhookUrl !== undefined) {
+        await assertSafeEgressUrl(config.notifications.webhookUrl, {
+          allowLoopback: allowLoopbackEgress,
+        });
+      }
       return reply.code(200).send({ valid: true, config });
     },
   );
@@ -112,6 +121,12 @@ export function registerProjectRoutes(app: FastifyInstance, options: ProjectRout
       }
       const params = projectIdParamsSchema.parse(request.params);
       const body = validateCanaryYamlRequestSchema.parse(request.body);
+      const parsedCfg = parseAndValidateCanaryYaml(body.yaml);
+      if (parsedCfg.notifications?.webhookUrl !== undefined) {
+        await assertSafeEgressUrl(parsedCfg.notifications.webhookUrl, {
+          allowLoopback: allowLoopbackEgress,
+        });
+      }
       const result = await projectsService.applyCanaryConfig({
         projectId: params.projectId,
         yaml: body.yaml,

@@ -469,6 +469,17 @@ describe('Dynamic Edge Reverse Proxy (@canaryforge/proxy)', () => {
     expect(rawSetCookie).toContain('HttpOnly');
     expect(rawSetCookie).toContain('SameSite=Lax');
     expect(rawSetCookie).toContain('Path=/');
+    expect(rawSetCookie).not.toContain('Secure');
+
+    // Behind TLS-terminating proxy: X-Forwarded-Proto: https emits `; Secure`
+    const httpsRes = await httpRequest(proxyUrl, '/p/orders/cart', {
+      headers: { 'x-forwarded-proto': 'https, http' },
+    });
+    expect(httpsRes.statusCode).toBe(200);
+    const httpsSetCookie = Array.isArray(httpsRes.headers['set-cookie'])
+      ? httpsRes.headers['set-cookie'].find((c) => c.startsWith(`${cookieName}=`))
+      : httpsRes.headers['set-cookie'];
+    expect(httpsSetCookie).toContain('Secure');
 
     for (let i = 0; i < 15; i += 1) {
       const pinned = await httpRequest(proxyUrl, '/p/orders/cart', {

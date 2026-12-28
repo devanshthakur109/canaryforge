@@ -5,6 +5,33 @@ const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const AUTH_TAG_BYTES = 16;
 const HKDF_SALT = Buffer.from('canaryforge:secrets-vault:hkdf-salt:v1', 'utf8');
+const WEBHOOK_HKDF_SALT = Buffer.from('canaryforge:webhook-hmac:salt:v1', 'utf8');
+const WEBHOOK_HKDF_INFO = Buffer.from('canaryforge:webhook-hmac:signing-key:v1', 'utf8');
+
+/**
+ * Resolves the webhook HMAC signing secret. Uses WEBHOOK_SIGNING_SECRET when explicitly
+ * configured, or derives an isolated domain-separated 32-byte HKDF-SHA256 subkey so the
+ * raw SECRETS_MASTER_KEY is never reused for outbound webhook signatures.
+ */
+export function resolveWebhookSigningSecret(env: {
+  readonly SECRETS_MASTER_KEY: string;
+  readonly WEBHOOK_SIGNING_SECRET?: string | undefined;
+}): string {
+  if (env.WEBHOOK_SIGNING_SECRET !== undefined && env.WEBHOOK_SIGNING_SECRET.length >= 32) {
+    return env.WEBHOOK_SIGNING_SECRET;
+  }
+  if (env.SECRETS_MASTER_KEY.length < 32) {
+    throw new Error('Master vault key must be at least 32 characters long');
+  }
+  const derived = hkdfSync(
+    'sha256',
+    Buffer.from(env.SECRETS_MASTER_KEY, 'utf8'),
+    WEBHOOK_HKDF_SALT,
+    WEBHOOK_HKDF_INFO,
+    KEY_BYTES,
+  );
+  return Buffer.from(derived).toString('hex');
+}
 
 export interface SecretAadContext {
   readonly projectId: string;

@@ -19,5 +19,7 @@ export default defineConfig({
     unstubGlobals: true,
     testTimeout: 10_000,
     hookTimeout: 10_000,
+    // Cap worker fan-out to avoid loopback/Redis/Docker CPU starvation on real-time SLO tests.
+    maxWorkers: 4,
   },
 });

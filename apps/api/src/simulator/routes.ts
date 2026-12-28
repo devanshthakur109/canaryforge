@@ -4,6 +4,8 @@ import { z } from 'zod';
 import type { AuthGuards } from '../auth/guards.js';
 import { AuditAction, type PrismaClient } from '../db/prisma.js';
 import { AppError } from '../errors/app-error.js';
+import type { RateLimiter, RateLimitRuleConfig } from '../security/rate-limit.js';
+import { assertSafeEgressUrl } from '../security/ssrf.js';
 import {
   chaosConfigPayloadSchema,
   chaosVersionSchema,
@@ -25,6 +27,9 @@ export interface RegisterSimulatorRoutesOptions {
   readonly loadGenerator: LoadGeneratorInstance;
   readonly chaosControl: ChaosControlService;
   readonly authGuards: AuthGuards;
+  readonly allowLoopbackEgress?: boolean;
+  readonly rateLimiter?: RateLimiter;
+  readonly loadStartRateLimit?: RateLimitRuleConfig;
 }
 
 function parseProjectId(params: unknown): string {
@@ -53,8 +58,21 @@ export function registerSimulatorRoutes(
   app: FastifyInstance,
   options: RegisterSimulatorRoutesOptions,
 ): void {
-  const { prisma, loadGenerator, chaosControl, authGuards } = options;
+  const { prisma, loadGenerator, chaosControl, authGuards, rateLimiter, loadStartRateLimit } =
+    options;
+  const allowLoopbackEgress =
+    options.allowLoopbackEgress ?? process.env['NODE_ENV'] !== 'production';
   const requireOperator = [authGuards.authenticate, authGuards.requireRoles('ADMIN', 'DEVELOPER')];
+  const loadStartPreHandlers =
+    rateLimiter !== undefined && loadStartRateLimit !== undefined
+      ? [
+          ...requireOperator,
+          rateLimiter.limit('load-start', loadStartRateLimit, (req) => {
+            const rawParams = req.params as { projectId?: string };
+            return `${req.user?.id ?? req.ip}:${rawParams.projectId ?? 'unknown'}`;
+          }),
+        ]
+      : requireOperator;
 
   app.get(
     '/api/v1/projects/:projectId/simulator/load',
@@ -68,7 +86,7 @@ export function registerSimulatorRoutes(
 
   app.post(
     '/api/v1/projects/:projectId/simulator/load/start',
-    { preHandler: requireOperator },
+    { preHandler: loadStartPreHandlers },
     async (request) => {
       const projectId = parseProjectId(request.params);
       const project = await ensureProject(prisma, projectId);
@@ -82,6 +100,12 @@ export function registerSimulatorRoutes(
             message: issue.message,
           })),
         );
+      }
+
+      if (parsedBody.data.targetBaseUrl !== undefined) {
+        await assertSafeEgressUrl(parsedBody.data.targetBaseUrl, {
+          allowLoopback: allowLoopbackEgress,
+        });
       }
 
       const snapshot = loadGenerator.startLoadBurst(project.id, project.slug, parsedBody.data);

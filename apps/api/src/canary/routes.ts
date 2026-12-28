@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AuthGuards } from '../auth/guards.js';
 import type { PrismaClient } from '../db/prisma.js';
 import { AppError } from '../errors/app-error.js';
+import { assertSafeEgressUrl } from '../security/ssrf.js';
 import type { RollbackEngineInstance } from './rollback-engine.js';
 import type { CanaryStateMachineInstance } from './state-machine.js';
 
@@ -43,6 +44,7 @@ export interface RegisterCanaryRoutesOptions {
   readonly authGuards: AuthGuards;
   readonly rollbackEngine?: RollbackEngineInstance;
   readonly prisma?: PrismaClient;
+  readonly allowLoopbackEgress?: boolean;
 }
 
 function parseProjectId(params: unknown): string {
@@ -69,6 +71,8 @@ export function registerCanaryRoutes(
   options: RegisterCanaryRoutesOptions,
 ): void {
   const { stateMachine, authGuards, rollbackEngine, prisma } = options;
+  const allowLoopbackEgress =
+    options.allowLoopbackEgress ?? process.env['NODE_ENV'] !== 'production';
   const requireOperator = [authGuards.authenticate, authGuards.requireRoles('ADMIN', 'DEVELOPER')];
 
   app.get(
@@ -163,6 +167,11 @@ export function registerCanaryRoutes(
               message: issue.message,
             })),
           );
+        }
+        if (parsedBody.data?.webhookUrl !== undefined) {
+          await assertSafeEgressUrl(parsedBody.data.webhookUrl, {
+            allowLoopback: allowLoopbackEgress,
+          });
         }
         const result = await rollbackEngine.executeRollback({
           projectId,

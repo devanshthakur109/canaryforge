@@ -18,6 +18,7 @@ import { removeImage } from './docker/builder.js';
 import { getDockerClient } from './docker/client.js';
 import { removeProjectNetwork } from './docker/network.js';
 import { PROXY_ROUTES_HASH_KEY } from './proxy-sync/publisher.js';
+import { resolveWebhookSigningSecret } from './secrets/crypto.js';
 import { createSecretsService } from './secrets/service.js';
 import { createContainerLifecycleService } from './docker/lifecycle.js';
 import { createLoadGenerator } from './simulator/load-generator.js';
@@ -244,7 +245,7 @@ describe('Checkpoint 2 Full Live Chaos -> Auto-Rollback E2E', () => {
       redis,
       lifecycleService,
       telemetryAggregator,
-      webhookSigningSecret: baseEnv.SECRETS_MASTER_KEY,
+      webhookSigningSecret: resolveWebhookSigningSecret(baseEnv),
       webhookBaseBackoffMs: 20,
     });
     const stateMachine = createCanaryStateMachine({

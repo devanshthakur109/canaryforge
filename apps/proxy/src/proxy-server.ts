@@ -103,6 +103,16 @@ function isTlsRequest(req: IncomingMessage): boolean {
   return 'encrypted' in req.socket && Boolean(req.socket.encrypted);
 }
 
+function isForwardedProtoHttps(headers: IncomingHttpHeaders): boolean {
+  const raw = headers['x-forwarded-proto'];
+  const headerValue = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof headerValue !== 'string') {
+    return false;
+  }
+  const firstToken = headerValue.split(',')[0]?.trim().toLowerCase();
+  return firstToken === 'https';
+}
+
 function collectHopByHopHeaders(headers: IncomingHttpHeaders): Set<string> {
   const skip = new Set(HOP_BY_HOP_HEADERS);
   const connectionHeader = headers.connection;
@@ -436,7 +446,7 @@ export function createProxyServer(options: ProxyServerOptions = {}): ProxyServer
       return;
     }
 
-    const isSecureClient = isTlsRequest(req);
+    const isSecureClient = isTlsRequest(req) || isForwardedProtoHttps(req.headers);
     const isHttpsUpstream = targetUrl.protocol === 'https:';
     const upstreamTransport = isHttpsUpstream ? https : http;
     const upstreamAgent = isHttpsUpstream ? httpsAgent : httpAgent;

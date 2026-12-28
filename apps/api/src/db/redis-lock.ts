@@ -9,16 +9,25 @@ else
 end
 `;
 
+const EXTEND_LOCK_LUA = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("pexpire", KEYS[1], ARGV[2])
+else
+  return 0
+end
+`;
+
 export interface RedisLockHandle {
   readonly acquired: boolean;
   readonly token: string;
+  readonly extend: (ttlMs?: number) => Promise<boolean>;
   readonly release: () => Promise<void>;
 }
 
 /**
- * Acquires a distributed Redis mutex using atomic SET NX PX and returns an
- * idempotent release handle guarded by a compare-and-delete Lua script so a
- * slow lock holder can never delete another replica's lock after TTL expiry.
+ * Acquires a distributed Redis mutex using atomic SET NX PX and returns
+ * idempotent extend/release handles guarded by compare-and-delete/pexpire Lua
+ * scripts so a slow lock holder can never affect another replica's lock.
  */
 export async function acquireRedisLock(
   redis: Redis,
@@ -31,6 +40,24 @@ export async function acquireRedisLock(
   const acquired = result === 'OK';
 
   let released = false;
+  const extend = async (nextTtlMs: number = safeTtlMs): Promise<boolean> => {
+    if (!acquired || released) {
+      return false;
+    }
+    try {
+      const reply = await redis.eval(
+        EXTEND_LOCK_LUA,
+        1,
+        key,
+        token,
+        String(Math.max(100, Math.floor(nextTtlMs))),
+      );
+      return Number(reply) === 1;
+    } catch {
+      return false;
+    }
+  };
+
   const release = async (): Promise<void> => {
     if (!acquired || released) {
       return;
@@ -43,5 +70,5 @@ export async function acquireRedisLock(
     }
   };
 
-  return { acquired, token, release };
+  return { acquired, token, extend, release };
 }

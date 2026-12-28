@@ -24,12 +24,15 @@ import {
   getPrismaClient,
   type PrismaClient,
 } from './db/prisma.js';
+import { checkRedisHealth, connectRedis, createRedisClient, disconnectRedis } from './db/redis.js';
+import type { Redis } from 'ioredis';
 
 const repoRoot = resolve(import.meta.dirname, '../../..');
 
 describe('Auth & RBAC', () => {
   let env: AppEnv;
   let prisma: PrismaClient;
+  let redis: Redis;
   let app: FastifyInstance;
   const createdUserIds: string[] = [];
   const seededAdminEmail = `seed-admin-${randomUUID().slice(0, 8)}@canaryforge.local`;
@@ -38,7 +41,12 @@ describe('Auth & RBAC', () => {
   beforeAll(async () => {
     env = loadEnv({ dotenvPath: resolve(repoRoot, '.env') });
     prisma = getPrismaClient({ databaseUrl: env.DATABASE_URL });
+    redis = createRedisClient({
+      redisUrl: env.REDIS_URL,
+      ...(env.REDIS_PASSWORD !== undefined ? { password: env.REDIS_PASSWORD } : {}),
+    });
     await connectDatabase(prisma);
+    await connectRedis(redis);
 
     const seeded = await runSeed(prisma, {
       adminEmail: seededAdminEmail,
@@ -50,12 +58,13 @@ describe('Auth & RBAC', () => {
     app = await buildApp({
       env,
       prisma,
+      redis,
       logger: false,
       checkDatabase: () => checkDatabaseHealth(prisma),
-      checkRedis: () => Promise.resolve({ ok: true, latencyMs: 1 }),
+      checkRedis: () => checkRedisHealth(redis),
     });
 
-    const authGuards = createAuthGuards(createJwtService(env));
+    const authGuards = createAuthGuards(createJwtService(env), { redis });
     app.get(
       '/__test/rbac/admin-only',
       { preHandler: [authGuards.authenticate, authGuards.requireRoles(UserRole.ADMIN)] },
@@ -95,6 +104,7 @@ describe('Auth & RBAC', () => {
       });
     }
     await app.close();
+    await disconnectRedis(redis);
     await disconnectDatabase(prisma);
   });
 
@@ -236,6 +246,29 @@ describe('Auth & RBAC', () => {
     });
     expect(replayRes.statusCode).toBe(401);
 
+    // Existing access token issued before replay MUST be rejected immediately (401).
+    const meAfterReplay = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${rotated.tokens.accessToken}` },
+    });
+    expect(meAfterReplay.statusCode).toBe(401);
+
+    // A brand-new login immediately after replay revocation MUST succeed.
+    const freshLoginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email, password },
+    });
+    expect(freshLoginRes.statusCode).toBe(200);
+    const freshSession = authSessionResponseSchema.parse(freshLoginRes.json());
+    const meFresh = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${freshSession.tokens.accessToken}` },
+    });
+    expect(meFresh.statusCode).toBe(200);
+
     const followUpRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/refresh',
@@ -282,6 +315,22 @@ describe('Auth & RBAC', () => {
       payload: { refreshToken: session.tokens.refreshToken },
     });
     expect(refreshAfterLogout.statusCode).toBe(401);
+
+    // Single-session logout must immediately revoke the Bearer access token too (401).
+    const meAfterLogout = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${session.tokens.accessToken}` },
+    });
+    expect(meAfterLogout.statusCode).toBe(401);
+
+    // Subsequent fresh login works cleanly in the same second.
+    const reloginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email, password },
+    });
+    expect(reloginRes.statusCode).toBe(200);
   });
 
   it('enforces RBAC role guards across ADMIN, DEVELOPER, and VIEWER', async () => {

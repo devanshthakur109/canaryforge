@@ -9,6 +9,7 @@ import {
   type PrismaClient,
   type UserRole,
 } from '../db/prisma.js';
+import { acquireRedisLock } from '../db/redis-lock.js';
 import { AppError } from '../errors/app-error.js';
 import { syncProjectRouteToProxy, type ProxySyncLogger } from '../proxy-sync/publisher.js';
 import type { TelemetryAggregatorInstance } from '../telemetry/aggregator.js';
@@ -28,7 +29,11 @@ const RUNNABLE_RELEASE_STATUSES: readonly ReleaseStatus[] = [
 ];
 
 export const BREACH_STREAK_KEY_PREFIX = 'canaryforge:canary:breach-streak:';
+export const LATEST_SLO_KEY_PREFIX = 'canaryforge:canary:latest-slo:';
+export const PROJECT_TRANSITION_LOCK_PREFIX = 'canaryforge:lock:project-transition:';
+export const DEFAULT_PROJECT_TRANSITION_LOCK_TTL_MS = 15_000;
 const BREACH_STREAK_TTL_SECONDS = 600;
+const LATEST_SLO_TTL_SECONDS = 3_600;
 
 export type CanaryRolloutState = 'IDLE' | 'CANARY_ACTIVE' | 'PAUSED' | 'PROMOTED' | 'ROLLED_BACK';
 
@@ -81,6 +86,7 @@ export interface CanaryStateMachineOptions {
   readonly onSloBreach?: OnSloBreachHandler;
   readonly logger?: ProxySyncLogger;
   readonly upstreamHost?: string;
+  readonly breachStreakKeyPrefix?: string;
 }
 
 export interface CanaryStateMachineInstance {
@@ -243,10 +249,67 @@ export function createCanaryStateMachine(
     ...(upstreamHost !== undefined ? { upstreamHost } : {}),
   };
 
-  const latestEvaluations = new Map<string, SloEvaluationResult>();
+  const fallbackLatestEvaluations = new Map<string, SloEvaluationResult>();
   const fallbackBreachStreaks = new Map<string, number>();
 
-  const streakKey = (projectId: string): string => `${BREACH_STREAK_KEY_PREFIX}${projectId}`;
+  const streakPrefix = options.breachStreakKeyPrefix ?? BREACH_STREAK_KEY_PREFIX;
+  const streakKey = (projectId: string): string => `${streakPrefix}${projectId}`;
+  const latestSloKey = (projectId: string): string => `${LATEST_SLO_KEY_PREFIX}${projectId}`;
+
+  const withTransitionLock = async <T>(projectId: string, fn: () => Promise<T>): Promise<T> => {
+    const lock = await acquireRedisLock(
+      redis,
+      `${PROJECT_TRANSITION_LOCK_PREFIX}${projectId}`,
+      DEFAULT_PROJECT_TRANSITION_LOCK_TTL_MS,
+    );
+    if (!lock.acquired) {
+      throw AppError.conflict(
+        `Another canary transition or rollback is already in progress for project "${projectId}"`,
+      );
+    }
+    try {
+      return await fn();
+    } finally {
+      await lock.release();
+    }
+  };
+
+  const persistLatestEvaluation = async (
+    projectId: string,
+    evaluation: SloEvaluationResult,
+  ): Promise<void> => {
+    fallbackLatestEvaluations.set(projectId, evaluation);
+    try {
+      await redis.set(
+        latestSloKey(projectId),
+        JSON.stringify(evaluation),
+        'EX',
+        LATEST_SLO_TTL_SECONDS,
+      );
+    } catch (error: unknown) {
+      logger?.warn?.(
+        {
+          projectId,
+          error: error instanceof Error ? error.message : 'Redis latestSlo SET error',
+        },
+        'Failed to persist latest SLO evaluation in Redis; retaining in-memory fallback',
+      );
+    }
+  };
+
+  const loadLatestEvaluation = async (projectId: string): Promise<SloEvaluationResult | null> => {
+    try {
+      const raw = await redis.get(latestSloKey(projectId));
+      if (raw !== null) {
+        const parsed = JSON.parse(raw) as SloEvaluationResult;
+        fallbackLatestEvaluations.set(projectId, parsed);
+        return parsed;
+      }
+      return fallbackLatestEvaluations.get(projectId) ?? null;
+    } catch {
+      return fallbackLatestEvaluations.get(projectId) ?? null;
+    }
+  };
 
   const incrementBreachStreak = async (projectId: string): Promise<number> => {
     try {
@@ -342,6 +405,7 @@ export function createCanaryStateMachine(
       readonly configVersion: number;
       readonly updatedAt: Date;
     },
+    latestSlo: SloEvaluationResult | null = fallbackLatestEvaluations.get(projectId) ?? null,
   ): CanaryRolloutStatusDto => {
     const rolloutPolicy = extractRolloutPolicyFromProject(canaryConfigJson);
     const currentStep =
@@ -361,7 +425,7 @@ export function createCanaryStateMachine(
       stepDurationSeconds: currentStep?.holdSeconds ?? 30,
       configVersion: rule.configVersion,
       stepStartedAt: rule.stepStartedAt.toISOString(),
-      latestSlo: latestEvaluations.get(projectId) ?? null,
+      latestSlo,
       updatedAt: rule.updatedAt.toISOString(),
     };
   };
@@ -379,96 +443,99 @@ export function createCanaryStateMachine(
           canaryState: CanaryState.IDLE,
         },
       }));
-    return toStatusDto(project.id, project.slug, project.canaryConfigJson, rule);
+    const latestSlo = await loadLatestEvaluation(project.id);
+    return toStatusDto(project.id, project.slug, project.canaryConfigJson, rule, latestSlo);
   };
 
   const startCanaryRollout = async (
     projectId: string,
     actorUserId?: string,
-  ): Promise<CanaryRolloutStatusDto> => {
-    const { project, v1Release, v2Release } = await loadProjectWithReleases(prisma, projectId);
-    if (v1Release === null) {
-      throw AppError.conflict('Cannot start canary rollout without an active running v1 release');
-    }
-    if (v2Release === null) {
-      throw AppError.conflict('Cannot start canary rollout without an active running v2 release');
-    }
+  ): Promise<CanaryRolloutStatusDto> =>
+    withTransitionLock(projectId, async () => {
+      const { project, v1Release, v2Release } = await loadProjectWithReleases(prisma, projectId);
+      if (v1Release === null) {
+        throw AppError.conflict('Cannot start canary rollout without an active running v1 release');
+      }
+      if (v2Release === null) {
+        throw AppError.conflict('Cannot start canary rollout without an active running v2 release');
+      }
 
-    const rolloutPolicy = extractRolloutPolicyFromProject(project.canaryConfigJson);
-    const firstStep = rolloutPolicy.steps[0];
-    if (firstStep === undefined) {
-      throw AppError.badRequest('Rollout steps configuration must contain at least one step');
-    }
+      const rolloutPolicy = extractRolloutPolicyFromProject(project.canaryConfigJson);
+      const firstStep = rolloutPolicy.steps[0];
+      if (firstStep === undefined) {
+        throw AppError.badRequest('Rollout steps configuration must contain at least one step');
+      }
 
-    const initialCanaryWeight = firstStep.weight;
-    const initialStableWeight = 100 - initialCanaryWeight;
-    const initialDbState = initialCanaryWeight >= 100 ? CanaryState.PROMOTED : CanaryState.RAMPING;
-    const initialMode =
-      initialCanaryWeight >= 100 ? TrafficRuleMode.MANUAL : TrafficRuleMode.AUTO_CANARY;
-    const actor = await resolveActor(prisma, actorUserId);
+      const initialCanaryWeight = firstStep.weight;
+      const initialStableWeight = 100 - initialCanaryWeight;
+      const initialDbState =
+        initialCanaryWeight >= 100 ? CanaryState.PROMOTED : CanaryState.RAMPING;
+      const initialMode =
+        initialCanaryWeight >= 100 ? TrafficRuleMode.MANUAL : TrafficRuleMode.AUTO_CANARY;
+      const actor = await resolveActor(prisma, actorUserId);
 
-    const startedAt = new Date();
-    const updatedRule = await prisma.$transaction(async (tx) => {
-      const rule = await tx.trafficRule.upsert({
-        where: { projectId: project.id },
-        create: {
-          projectId: project.id,
-          stableWeight: initialStableWeight,
-          canaryWeight: initialCanaryWeight,
-          mode: initialMode,
-          canaryState: initialDbState,
-          currentStepIndex: 0,
-          stepStartedAt: startedAt,
-          configVersion: 1,
-        },
-        update: {
-          stableWeight: initialStableWeight,
-          canaryWeight: initialCanaryWeight,
-          mode: initialMode,
-          canaryState: initialDbState,
-          currentStepIndex: 0,
-          stepStartedAt: startedAt,
-          configVersion: { increment: 1 },
-        },
-      });
-
-      await tx.project.update({
-        where: { id: project.id },
-        data: {
-          activeStableReleaseId: v1Release.id,
-          activeCanaryReleaseId: v2Release.id,
-          status:
-            initialDbState === CanaryState.PROMOTED
-              ? ProjectStatus.IDLE
-              : ProjectStatus.CANARY_ACTIVE,
-        },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          actorId: actor.actorId,
-          actorEmail: actor.actorEmail,
-          actorRole: actor.actorRole,
-          action: AuditAction.TRAFFIC_RULE_UPDATED,
-          resourceType: 'Project',
-          resourceId: project.id,
-          metadata: {
-            event: 'CANARY_ROLLOUT_STARTED',
+      const startedAt = new Date();
+      const updatedRule = await prisma.$transaction(async (tx) => {
+        const rule = await tx.trafficRule.upsert({
+          where: { projectId: project.id },
+          create: {
+            projectId: project.id,
             stableWeight: initialStableWeight,
             canaryWeight: initialCanaryWeight,
-            stepIndex: 0,
-            holdSeconds: firstStep.holdSeconds,
+            mode: initialMode,
+            canaryState: initialDbState,
+            currentStepIndex: 0,
+            stepStartedAt: startedAt,
+            configVersion: 1,
           },
-        },
+          update: {
+            stableWeight: initialStableWeight,
+            canaryWeight: initialCanaryWeight,
+            mode: initialMode,
+            canaryState: initialDbState,
+            currentStepIndex: 0,
+            stepStartedAt: startedAt,
+            configVersion: { increment: 1 },
+          },
+        });
+
+        await tx.project.update({
+          where: { id: project.id },
+          data: {
+            activeStableReleaseId: v1Release.id,
+            activeCanaryReleaseId: v2Release.id,
+            status:
+              initialDbState === CanaryState.PROMOTED
+                ? ProjectStatus.IDLE
+                : ProjectStatus.CANARY_ACTIVE,
+          },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            actorId: actor.actorId,
+            actorEmail: actor.actorEmail,
+            actorRole: actor.actorRole,
+            action: AuditAction.TRAFFIC_RULE_UPDATED,
+            resourceType: 'Project',
+            resourceId: project.id,
+            metadata: {
+              event: 'CANARY_ROLLOUT_STARTED',
+              stableWeight: initialStableWeight,
+              canaryWeight: initialCanaryWeight,
+              stepIndex: 0,
+              holdSeconds: firstStep.holdSeconds,
+            },
+          },
+        });
+
+        return rule;
       });
 
-      return rule;
+      await resetBreachStreak(project.id);
+      await syncProjectRouteToProxy(project.id, syncDeps);
+      return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
     });
-
-    await resetBreachStreak(project.id);
-    await syncProjectRouteToProxy(project.id, syncDeps);
-    return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
-  };
 
   const evaluateAndProgressRollout = async (
     projectId: string,
@@ -498,7 +565,7 @@ export function createCanaryStateMachine(
       thresholds: sloPolicy,
       evaluatedAt: new Date(nowMs).toISOString(),
     });
-    latestEvaluations.set(project.id, evaluation);
+    await persistLatestEvaluation(project.id, evaluation);
 
     if (evaluation.breached) {
       const streak = await incrementBreachStreak(project.id);
@@ -695,149 +762,152 @@ export function createCanaryStateMachine(
   const promoteCanary = async (
     projectId: string,
     actorUserId?: string,
-  ): Promise<CanaryRolloutStatusDto> => {
-    const { project, v2Release } = await loadProjectWithReleases(prisma, projectId);
-    if (v2Release === null) {
-      throw AppError.conflict('Cannot promote canary without an active running v2 release');
-    }
+  ): Promise<CanaryRolloutStatusDto> =>
+    withTransitionLock(projectId, async () => {
+      const { project, v2Release } = await loadProjectWithReleases(prisma, projectId);
+      if (v2Release === null) {
+        throw AppError.conflict('Cannot promote canary without an active running v2 release');
+      }
 
-    const rolloutPolicy = extractRolloutPolicyFromProject(project.canaryConfigJson);
-    const finalIndex = Math.max(0, rolloutPolicy.steps.length - 1);
-    const actor = await resolveActor(prisma, actorUserId);
+      const rolloutPolicy = extractRolloutPolicyFromProject(project.canaryConfigJson);
+      const finalIndex = Math.max(0, rolloutPolicy.steps.length - 1);
+      const actor = await resolveActor(prisma, actorUserId);
 
-    const updatedRule = await prisma.$transaction(async (tx) => {
-      const rule = await tx.trafficRule.upsert({
-        where: { projectId: project.id },
-        create: {
-          projectId: project.id,
-          stableWeight: 0,
-          canaryWeight: 100,
-          mode: TrafficRuleMode.MANUAL,
-          canaryState: CanaryState.PROMOTED,
-          currentStepIndex: finalIndex,
-          configVersion: 1,
-        },
-        update: {
-          stableWeight: 0,
-          canaryWeight: 100,
-          mode: TrafficRuleMode.MANUAL,
-          canaryState: CanaryState.PROMOTED,
-          currentStepIndex: finalIndex,
-          configVersion: { increment: 1 },
-        },
-      });
-      await tx.project.update({
-        where: { id: project.id },
-        data: { status: ProjectStatus.IDLE },
-      });
-      await tx.auditLog.create({
-        data: {
-          actorId: actor.actorId,
-          actorEmail: actor.actorEmail,
-          actorRole: actor.actorRole,
-          action: AuditAction.RELEASE_PROMOTED,
-          resourceType: 'Project',
-          resourceId: project.id,
-          metadata: {
-            source: 'manual',
+      const updatedRule = await prisma.$transaction(async (tx) => {
+        const rule = await tx.trafficRule.upsert({
+          where: { projectId: project.id },
+          create: {
+            projectId: project.id,
             stableWeight: 0,
             canaryWeight: 100,
+            mode: TrafficRuleMode.MANUAL,
+            canaryState: CanaryState.PROMOTED,
+            currentStepIndex: finalIndex,
+            configVersion: 1,
           },
-        },
+          update: {
+            stableWeight: 0,
+            canaryWeight: 100,
+            mode: TrafficRuleMode.MANUAL,
+            canaryState: CanaryState.PROMOTED,
+            currentStepIndex: finalIndex,
+            configVersion: { increment: 1 },
+          },
+        });
+        await tx.project.update({
+          where: { id: project.id },
+          data: { status: ProjectStatus.IDLE },
+        });
+        await tx.auditLog.create({
+          data: {
+            actorId: actor.actorId,
+            actorEmail: actor.actorEmail,
+            actorRole: actor.actorRole,
+            action: AuditAction.RELEASE_PROMOTED,
+            resourceType: 'Project',
+            resourceId: project.id,
+            metadata: {
+              source: 'manual',
+              stableWeight: 0,
+              canaryWeight: 100,
+            },
+          },
+        });
+        return rule;
       });
-      return rule;
-    });
 
-    await resetBreachStreak(project.id);
-    await syncProjectRouteToProxy(project.id, syncDeps);
-    return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
-  };
+      await resetBreachStreak(project.id);
+      await syncProjectRouteToProxy(project.id, syncDeps);
+      return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
+    });
 
   const pauseCanary = async (
     projectId: string,
     actorUserId?: string,
-  ): Promise<CanaryRolloutStatusDto> => {
-    const { project } = await loadProjectWithReleases(prisma, projectId);
-    if (project.trafficRule?.canaryState !== CanaryState.RAMPING) {
-      throw AppError.conflict('Canary rollout can only be paused while active');
-    }
+  ): Promise<CanaryRolloutStatusDto> =>
+    withTransitionLock(projectId, async () => {
+      const { project } = await loadProjectWithReleases(prisma, projectId);
+      if (project.trafficRule?.canaryState !== CanaryState.RAMPING) {
+        throw AppError.conflict('Canary rollout can only be paused while active');
+      }
 
-    const actor = await resolveActor(prisma, actorUserId);
-    const updatedRule = await prisma.$transaction(async (tx) => {
-      const rule = await tx.trafficRule.update({
-        where: { projectId: project.id },
-        data: {
-          canaryState: CanaryState.PAUSED,
-          mode: TrafficRuleMode.FROZEN,
-          configVersion: { increment: 1 },
-        },
-      });
-      await tx.auditLog.create({
-        data: {
-          actorId: actor.actorId,
-          actorEmail: actor.actorEmail,
-          actorRole: actor.actorRole,
-          action: AuditAction.TRAFFIC_RULE_UPDATED,
-          resourceType: 'Project',
-          resourceId: project.id,
-          metadata: {
-            event: 'CANARY_ROLLOUT_PAUSED',
-            stableWeight: rule.stableWeight,
-            canaryWeight: rule.canaryWeight,
+      const actor = await resolveActor(prisma, actorUserId);
+      const updatedRule = await prisma.$transaction(async (tx) => {
+        const rule = await tx.trafficRule.update({
+          where: { projectId: project.id },
+          data: {
+            canaryState: CanaryState.PAUSED,
+            mode: TrafficRuleMode.FROZEN,
+            configVersion: { increment: 1 },
           },
-        },
+        });
+        await tx.auditLog.create({
+          data: {
+            actorId: actor.actorId,
+            actorEmail: actor.actorEmail,
+            actorRole: actor.actorRole,
+            action: AuditAction.TRAFFIC_RULE_UPDATED,
+            resourceType: 'Project',
+            resourceId: project.id,
+            metadata: {
+              event: 'CANARY_ROLLOUT_PAUSED',
+              stableWeight: rule.stableWeight,
+              canaryWeight: rule.canaryWeight,
+            },
+          },
+        });
+        return rule;
       });
-      return rule;
-    });
 
-    await resetBreachStreak(project.id);
-    await syncProjectRouteToProxy(project.id, syncDeps);
-    return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
-  };
+      await resetBreachStreak(project.id);
+      await syncProjectRouteToProxy(project.id, syncDeps);
+      return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
+    });
 
   const resumeCanary = async (
     projectId: string,
     actorUserId?: string,
-  ): Promise<CanaryRolloutStatusDto> => {
-    const { project } = await loadProjectWithReleases(prisma, projectId);
-    if (project.trafficRule?.canaryState !== CanaryState.PAUSED) {
-      throw AppError.conflict('Canary rollout can only be resumed while paused');
-    }
+  ): Promise<CanaryRolloutStatusDto> =>
+    withTransitionLock(projectId, async () => {
+      const { project } = await loadProjectWithReleases(prisma, projectId);
+      if (project.trafficRule?.canaryState !== CanaryState.PAUSED) {
+        throw AppError.conflict('Canary rollout can only be resumed while paused');
+      }
 
-    const actor = await resolveActor(prisma, actorUserId);
-    const resumedAt = new Date();
-    const updatedRule = await prisma.$transaction(async (tx) => {
-      const rule = await tx.trafficRule.update({
-        where: { projectId: project.id },
-        data: {
-          canaryState: CanaryState.RAMPING,
-          mode: TrafficRuleMode.AUTO_CANARY,
-          stepStartedAt: resumedAt,
-          configVersion: { increment: 1 },
-        },
-      });
-      await tx.auditLog.create({
-        data: {
-          actorId: actor.actorId,
-          actorEmail: actor.actorEmail,
-          actorRole: actor.actorRole,
-          action: AuditAction.TRAFFIC_RULE_UPDATED,
-          resourceType: 'Project',
-          resourceId: project.id,
-          metadata: {
-            event: 'CANARY_ROLLOUT_RESUMED',
-            stableWeight: rule.stableWeight,
-            canaryWeight: rule.canaryWeight,
+      const actor = await resolveActor(prisma, actorUserId);
+      const resumedAt = new Date();
+      const updatedRule = await prisma.$transaction(async (tx) => {
+        const rule = await tx.trafficRule.update({
+          where: { projectId: project.id },
+          data: {
+            canaryState: CanaryState.RAMPING,
+            mode: TrafficRuleMode.AUTO_CANARY,
+            stepStartedAt: resumedAt,
+            configVersion: { increment: 1 },
           },
-        },
+        });
+        await tx.auditLog.create({
+          data: {
+            actorId: actor.actorId,
+            actorEmail: actor.actorEmail,
+            actorRole: actor.actorRole,
+            action: AuditAction.TRAFFIC_RULE_UPDATED,
+            resourceType: 'Project',
+            resourceId: project.id,
+            metadata: {
+              event: 'CANARY_ROLLOUT_RESUMED',
+              stableWeight: rule.stableWeight,
+              canaryWeight: rule.canaryWeight,
+            },
+          },
+        });
+        return rule;
       });
-      return rule;
-    });
 
-    await resetBreachStreak(project.id);
-    await syncProjectRouteToProxy(project.id, syncDeps);
-    return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
-  };
+      await resetBreachStreak(project.id);
+      await syncProjectRouteToProxy(project.id, syncDeps);
+      return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
+    });
 
   const updateTrafficWeights = async (
     projectId: string,
@@ -857,72 +927,75 @@ export function createCanaryStateMachine(
       );
     }
 
-    const { project, v1Release, v2Release } = await loadProjectWithReleases(prisma, projectId);
-    if (v1Weight > 0 && v1Release === null) {
-      throw AppError.conflict('Cannot assign weight to v1 without an active running v1 release');
-    }
-    if (v2Weight > 0 && v2Release === null) {
-      throw AppError.conflict('Cannot assign weight to v2 without an active running v2 release');
-    }
+    return withTransitionLock(projectId, async () => {
+      const { project, v1Release, v2Release } = await loadProjectWithReleases(prisma, projectId);
+      if (v1Weight > 0 && v1Release === null) {
+        throw AppError.conflict('Cannot assign weight to v1 without an active running v1 release');
+      }
+      if (v2Weight > 0 && v2Release === null) {
+        throw AppError.conflict('Cannot assign weight to v2 without an active running v2 release');
+      }
 
-    const nextState =
-      v2Weight === 100
-        ? CanaryState.PROMOTED
-        : v2Weight === 0
-          ? CanaryState.IDLE
-          : CanaryState.RAMPING;
-    const actor = await resolveActor(prisma, actorUserId);
+      const nextState =
+        v2Weight === 100
+          ? CanaryState.PROMOTED
+          : v2Weight === 0
+            ? CanaryState.IDLE
+            : CanaryState.RAMPING;
+      const actor = await resolveActor(prisma, actorUserId);
 
-    const changedAt = new Date();
-    const updatedRule = await prisma.$transaction(async (tx) => {
-      const rule = await tx.trafficRule.upsert({
-        where: { projectId: project.id },
-        create: {
-          projectId: project.id,
-          stableWeight: v1Weight,
-          canaryWeight: v2Weight,
-          mode: TrafficRuleMode.MANUAL,
-          canaryState: nextState,
-          currentStepIndex: 0,
-          stepStartedAt: changedAt,
-          configVersion: 1,
-        },
-        update: {
-          stableWeight: v1Weight,
-          canaryWeight: v2Weight,
-          mode: TrafficRuleMode.MANUAL,
-          canaryState: nextState,
-          stepStartedAt: changedAt,
-          configVersion: { increment: 1 },
-        },
-      });
-      await tx.project.update({
-        where: { id: project.id },
-        data: {
-          status: v2Weight > 0 && v2Weight < 100 ? ProjectStatus.CANARY_ACTIVE : ProjectStatus.IDLE,
-        },
-      });
-      await tx.auditLog.create({
-        data: {
-          actorId: actor.actorId,
-          actorEmail: actor.actorEmail,
-          actorRole: actor.actorRole,
-          action: AuditAction.TRAFFIC_RULE_UPDATED,
-          resourceType: 'Project',
-          resourceId: project.id,
-          metadata: {
-            event: 'MANUAL_TRAFFIC_SPLIT',
+      const changedAt = new Date();
+      const updatedRule = await prisma.$transaction(async (tx) => {
+        const rule = await tx.trafficRule.upsert({
+          where: { projectId: project.id },
+          create: {
+            projectId: project.id,
             stableWeight: v1Weight,
             canaryWeight: v2Weight,
+            mode: TrafficRuleMode.MANUAL,
+            canaryState: nextState,
+            currentStepIndex: 0,
+            stepStartedAt: changedAt,
+            configVersion: 1,
           },
-        },
+          update: {
+            stableWeight: v1Weight,
+            canaryWeight: v2Weight,
+            mode: TrafficRuleMode.MANUAL,
+            canaryState: nextState,
+            stepStartedAt: changedAt,
+            configVersion: { increment: 1 },
+          },
+        });
+        await tx.project.update({
+          where: { id: project.id },
+          data: {
+            status:
+              v2Weight > 0 && v2Weight < 100 ? ProjectStatus.CANARY_ACTIVE : ProjectStatus.IDLE,
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            actorId: actor.actorId,
+            actorEmail: actor.actorEmail,
+            actorRole: actor.actorRole,
+            action: AuditAction.TRAFFIC_RULE_UPDATED,
+            resourceType: 'Project',
+            resourceId: project.id,
+            metadata: {
+              event: 'MANUAL_TRAFFIC_SPLIT',
+              stableWeight: v1Weight,
+              canaryWeight: v2Weight,
+            },
+          },
+        });
+        return rule;
       });
-      return rule;
-    });
 
-    await resetBreachStreak(project.id);
-    await syncProjectRouteToProxy(project.id, syncDeps);
-    return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
+      await resetBreachStreak(project.id);
+      await syncProjectRouteToProxy(project.id, syncDeps);
+      return toStatusDto(project.id, project.slug, project.canaryConfigJson, updatedRule);
+    });
   };
 
   return {

@@ -34,8 +34,15 @@ import { registerProjectRoutes } from './projects/routes.js';
 import { createProjectsService } from './projects/service.js';
 import { registerReleaseRoutes } from './releases/routes.js';
 import { createReleasesService } from './releases/service.js';
+import { resolveWebhookSigningSecret } from './secrets/crypto.js';
 import { registerSecretsRoutes } from './secrets/routes.js';
 import { createSecretsService } from './secrets/service.js';
+import {
+  createDefaultRateLimitPolicies,
+  createRateLimiter,
+  type RateLimitPolicies,
+} from './security/rate-limit.js';
+import { resolveAllowLocalEgress } from './security/ssrf.js';
 import { createChaosControlService } from './simulator/chaos-control.js';
 import { createLoadGenerator, type LoadGeneratorInstance } from './simulator/load-generator.js';
 import { registerSimulatorRoutes } from './simulator/routes.js';
@@ -63,6 +70,7 @@ export interface BuildAppOptions {
   readonly mockWebhookStore?: MockWebhookStore;
   readonly loadGenerator?: LoadGeneratorInstance;
   readonly getWsConnectedClientCount?: () => number;
+  readonly rateLimitConfig?: Partial<RateLimitPolicies>;
   readonly readinessTimeoutMs?: number;
   readonly logger?: FastifyServerOptions['logger'];
   readonly loggerInstance?: FastifyBaseLogger;
@@ -268,12 +276,30 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
 
   if (options.prisma !== undefined) {
+    const allowLoopbackEgress = resolveAllowLocalEgress(options.env);
+    const webhookSigningSecret = resolveWebhookSigningSecret(options.env);
+    const baseRatePolicies = createDefaultRateLimitPolicies(options.env.NODE_ENV);
+    const rateLimitPolicies: RateLimitPolicies = {
+      ...baseRatePolicies,
+      ...options.rateLimitConfig,
+    };
+    const rateLimiter = createRateLimiter({
+      ...(options.redis !== undefined ? { redis: options.redis } : {}),
+      disabled: options.env.RATE_LIMIT_DISABLED === true,
+    });
+
     const jwtService = createJwtService(options.env);
-    const authGuards = createAuthGuards(jwtService);
+    const authGuards = createAuthGuards(
+      jwtService,
+      options.redis !== undefined ? { redis: options.redis } : {},
+    );
     registerAuthRoutes(app, {
       prisma: options.prisma,
       jwtService,
       authGuards,
+      accessTtlSeconds: options.env.JWT_ACCESS_TTL_SECONDS,
+      rateLimiter,
+      rateLimitPolicies,
       ...(options.redis !== undefined ? { redis: options.redis } : {}),
     });
     const secretsService = createSecretsService({
@@ -296,6 +322,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     registerProjectRoutes(app, {
       projectsService,
       authGuards,
+      allowLoopbackEgress,
     });
     const releasesService = createReleasesService(options.prisma);
     registerReleaseRoutes(app, {
@@ -306,6 +333,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       options.loadGenerator ??
       createLoadGenerator({
         defaultProxyBaseUrl: `http://127.0.0.1:${String(options.env.PROXY_PORT)}`,
+        allowLoopback: allowLoopbackEgress,
       });
     const chaosControl = createChaosControlService({ prisma: options.prisma });
     registerSimulatorRoutes(app, {
@@ -313,6 +341,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       loadGenerator,
       chaosControl,
       authGuards,
+      allowLoopbackEgress,
+      rateLimiter,
+      loadStartRateLimit: rateLimitPolicies.loadStart,
     });
     if (options.redis !== undefined) {
       const repoRoot = resolve(import.meta.dirname, '../../..');
@@ -329,15 +360,21 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         authGuards,
       });
 
-      const mockWebhookStore = options.mockWebhookStore ?? createMockWebhookStore();
-      registerMockWebhookRoutes(app, {
-        store: mockWebhookStore,
-        authGuards,
-      });
+      if (options.env.NODE_ENV !== 'production') {
+        const mockWebhookStore =
+          options.mockWebhookStore ?? createMockWebhookStore({ redis: options.redis });
+        registerMockWebhookRoutes(app, {
+          store: mockWebhookStore,
+          webhookSigningSecret,
+          authGuards,
+        });
+      }
 
       const defaultWebhookUrl =
         options.env.ALERT_WEBHOOK_URL ??
-        `http://127.0.0.1:${String(options.env.API_PORT)}/api/v1/webhooks/mock-receiver`;
+        (options.env.NODE_ENV !== 'production'
+          ? `http://127.0.0.1:${String(options.env.API_PORT)}/api/v1/webhooks/mock-receiver`
+          : undefined);
 
       const rollbackEngine =
         options.rollbackEngine ??
@@ -347,9 +384,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
               redis: options.redis,
               lifecycleService,
               telemetryAggregator: options.telemetryAggregator,
-              defaultWebhookUrl,
-              webhookSigningSecret: options.env.SECRETS_MASTER_KEY,
+              ...(defaultWebhookUrl !== undefined ? { defaultWebhookUrl } : {}),
+              webhookSigningSecret,
               webhookTimeoutMs: options.env.WEBHOOK_TIMEOUT_MS,
+              allowLoopbackWebhook: allowLoopbackEgress,
             })
           : undefined);
 
@@ -369,6 +407,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         registerCanaryRoutes(app, {
           stateMachine: canaryStateMachine,
           authGuards,
+          allowLoopbackEgress,
           ...(rollbackEngine !== undefined ? { rollbackEngine } : {}),
           prisma: options.prisma,
         });

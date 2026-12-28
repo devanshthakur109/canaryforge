@@ -3,7 +3,7 @@ import type Docker from 'dockerode';
 import type { AuthenticatedUser } from '../auth/guards.js';
 import { AuditAction, ReleaseStatus, type PrismaClient } from '../db/prisma.js';
 import { AppError } from '../errors/app-error.js';
-import type { SecretsService } from '../secrets/service.js';
+import { isForbiddenSecretKey, type SecretsService } from '../secrets/service.js';
 import { getDockerClient, mapDockerError, withDockerTimeout } from './client.js';
 import {
   CANARYFORGE_MANAGED_LABEL,
@@ -343,6 +343,16 @@ export function createContainerLifecycleService(
 
         // Load decrypted secrets strictly for container Env injection — never log these values!
         const decryptedSecrets = await secretsService.getDecryptedSecretsMap(release.projectId);
+        const safeSecrets: Record<string, string> = {};
+        for (const [secretKey, secretValue] of Object.entries(decryptedSecrets)) {
+          if (isForbiddenSecretKey(secretKey)) {
+            process.stderr.write(
+              `Skipping forbidden secret key "${secretKey}" during container env injection for release ${release.id}\n`,
+            );
+            continue;
+          }
+          safeSecrets[secretKey] = secretValue;
+        }
         const containerPort = release.project.containerPort;
         const containerName = sanitizeContainerName(
           release.project.slug,
@@ -351,7 +361,7 @@ export function createContainerLifecycleService(
         );
 
         const mergedEnv: Record<string, string> = {
-          ...decryptedSecrets,
+          ...safeSecrets,
           ...(input.extraEnv ?? {}),
           PORT: String(containerPort),
           CANARYFORGE_PROJECT: release.project.slug,

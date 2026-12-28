@@ -6,6 +6,7 @@ import {
 import { parseDocument } from 'yaml';
 import { z } from 'zod';
 import { AppError } from '../errors/app-error.js';
+import { assertSafeEgressUrlSync } from '../security/ssrf.js';
 
 export const MAX_CANARY_YAML_BYTES = 65_536;
 
@@ -82,6 +83,29 @@ export function parseAndValidateCanaryYaml(rawYaml: string): CanaryYamlConfig {
       message: 'canary.yaml failed schema validation',
       details,
     });
+  }
+
+  if (validated.data.notifications?.webhookUrl !== undefined) {
+    try {
+      assertSafeEgressUrlSync(validated.data.notifications.webhookUrl, {
+        allowLoopback: process.env['NODE_ENV'] !== 'production',
+      });
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : 'notifications.webhookUrl failed SSRF validation';
+      throw new AppError({
+        statusCode: 400,
+        code: 'CONFIG_INVALID',
+        message,
+        details: [
+          {
+            field: 'notifications.webhookUrl',
+            code: 'ssrf_blocked',
+            message,
+          },
+        ],
+      });
+    }
   }
 
   return validated.data;

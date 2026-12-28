@@ -14,7 +14,9 @@ import {
 } from './db/prisma.js';
 import { checkRedisHealth, connectRedis, disconnectRedis, getRedisClient } from './db/redis.js';
 import { createContainerLifecycleService } from './docker/lifecycle.js';
+import { resolveWebhookSigningSecret } from './secrets/crypto.js';
 import { createSecretsService } from './secrets/service.js';
+import { resolveAllowLocalEgress } from './security/ssrf.js';
 import { createLoadGenerator } from './simulator/load-generator.js';
 import { createTelemetryAggregator } from './telemetry/aggregator.js';
 import { createDockerStatsPoller } from './telemetry/docker-stats.js';
@@ -49,22 +51,28 @@ async function startServer(): Promise<void> {
     redis,
     dockerStatsPoller,
   });
-  const mockWebhookStore = createMockWebhookStore();
+  const allowLoopbackEgress = resolveAllowLocalEgress(env);
+  const webhookSigningSecret = resolveWebhookSigningSecret(env);
+  const mockWebhookStore = createMockWebhookStore({ redis });
   const loadGenerator = createLoadGenerator({
     defaultProxyBaseUrl: `http://127.0.0.1:${String(env.PROXY_PORT)}`,
+    allowLoopback: allowLoopbackEgress,
   });
   const defaultWebhookUrl =
     env.ALERT_WEBHOOK_URL ??
-    `http://127.0.0.1:${String(env.API_PORT)}/api/v1/webhooks/mock-receiver`;
+    (env.NODE_ENV !== 'production'
+      ? `http://127.0.0.1:${String(env.API_PORT)}/api/v1/webhooks/mock-receiver`
+      : undefined);
 
   const rollbackEngine = createRollbackEngine({
     prisma,
     redis,
     lifecycleService,
     telemetryAggregator,
-    defaultWebhookUrl,
-    webhookSigningSecret: env.SECRETS_MASTER_KEY,
+    ...(defaultWebhookUrl !== undefined ? { defaultWebhookUrl } : {}),
+    webhookSigningSecret,
     webhookTimeoutMs: env.WEBHOOK_TIMEOUT_MS,
+    allowLoopbackWebhook: allowLoopbackEgress,
   });
   const canaryStateMachine = createCanaryStateMachine({
     prisma,

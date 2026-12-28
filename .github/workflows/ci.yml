@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: canaryforge
+          POSTGRES_PASSWORD: canaryforge_ci_password
+          POSTGRES_DB: canaryforge
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U canaryforge -d canaryforge"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      NODE_ENV: test
+      LOG_LEVEL: silent
+      DATABASE_URL: postgresql://canaryforge:canaryforge_ci_password@127.0.0.1:5432/canaryforge?schema=public
+      REDIS_URL: redis://127.0.0.1:6379
+      JWT_ACCESS_SECRET: ci-access-secret-key-must-be-at-least-32-chars
+      JWT_REFRESH_SECRET: ci-refresh-secret-key-must-be-at-least-32-chars
+      SECRETS_MASTER_KEY: ci-secrets-master-key-must-be-at-least-32-chars
+      WEBHOOK_SIGNING_SECRET: ci-webhook-signing-secret-must-be-at-least-32-chars
+      ALLOW_LOCAL_EGRESS: 'true'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        run: pnpm --filter @canaryforge/api run db:generate
+
+      - name: Apply database migrations
+        run: pnpm --filter @canaryforge/api run db:migrate:deploy
+
+      - name: Build all workspaces
+        run: pnpm run build
+
+      - name: Typecheck all workspaces
+        run: pnpm run typecheck
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Format check
+        run: pnpm run format:check
+
+      - name: Run unit & integration tests (non-Docker-daemon suites)
+        run: >-
+          pnpm exec vitest run
+          tests/monorepo.config.test.ts
+          packages/shared/src/env.test.ts
+          packages/shared/src/schemas.test.ts
+          apps/demo-service/src/server.test.ts
+          apps/proxy/src/proxy.test.ts
+          apps/proxy/src/redis-sync.test.ts
+          apps/proxy/src/telemetry.test.ts
+          apps/web/src/web.test.tsx
+          apps/web/src/overview.test.tsx
+          apps/web/src/telemetry-chaos.test.tsx
+          apps/web/src/vault-incidents.test.tsx
+          apps/api/src/db/prisma.test.ts
+          apps/api/src/app.test.ts
+          apps/api/src/auth.test.ts
+          apps/api/src/secrets.test.ts
+          apps/api/src/projects-releases.test.ts
+          apps/api/src/proxy-sync.test.ts
+          apps/api/src/telemetry-ws.test.ts
+          apps/api/src/canary-state-machine.test.ts
+          apps/api/src/auto-rollback.test.ts
+          apps/api/src/simulator.test.ts
+          apps/api/src/security.test.ts

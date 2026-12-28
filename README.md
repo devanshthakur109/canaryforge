@@ -1,5 +1,7 @@
 # CanaryForge
 
+[![CI](https://github.com/devanshthakur109/canaryforge/actions/workflows/ci.yml/badge.svg)](https://github.com/devanshthakur109/canaryforge/actions/workflows/ci.yml)
+
 Self-hosted, zero-downtime **canary deployment, dynamic edge reverse proxy, and autonomous auto-rollback control plane** — built 100% with free, open-source, locally runnable tooling (Node.js 22+, pnpm, Docker, PostgreSQL 16, Redis 7, Prometheus). Zero paid APIs or cloud SDKs.
 
 ## Key Engineering Highlights
@@ -11,6 +13,7 @@ Self-hosted, zero-downtime **canary deployment, dynamic edge reverse proxy, and 
 - **Security by Design**: JWT access/refresh token rotation with SHA-256 family replay detection, RBAC (`ADMIN` / `DEVELOPER` / `VIEWER`), and an `AES-256-GCM + HKDF-SHA256` secrets vault (metadata-only API & UI views).
 - **Mission Control Dashboard (`apps/web`)**: React 19 + Vite + Tailwind v4 dark-ops UI with cross-tab single-flight `401` token refresh lock, single-use Redis WebSocket tickets, live SSE Docker build log drawer, 4 dual-series SVG telemetry charts, manual traffic split slider, built-in Load Generator & Chaos Injection console, `canary.yaml` validator, Incident Post-Mortem explorer, and local Mock Webhook inspector.
 - **Production Hardening (v2.0)**: Distributed Redis locks (atomic `SET NX PX` + Lua compare-and-delete) guarding multi-replica watchdogs and rollbacks, DB-persisted `stepStartedAt` dwell timers, enforced `consecutiveBreaches` & `autoRollback` policies, truthful `PROXY_SYNC_FAILED` reporting after retry, bucket-weighted reservoir percentile estimation with idle/removed project eviction, explicit `canaryforge.track` Docker labels with semver fallbacks, single-use 30s WebSocket tickets (`GETDEL`), and cross-tab `navigator.locks` refresh token coordination.
+- **Security & Production Architecture (v3.0)**: DNS-aware SSRF egress guard (`http`/`https` only, blocking metadata/RFC1918/CGNAT/ULA/IPv4-mapped IPv6 and loopback in production via `ALLOW_LOCAL_EGRESS`), domain-separated webhook HMAC signing key (`WEBHOOK_SIGNING_SECRET` or HKDF-SHA256 subkey), atomic Redis Lua rate limiting (`429` + `Retry-After`) on auth/ticket/load endpoints, container env-var injection blocklist (`LD_PRELOAD`, `NODE_OPTIONS`, `PATH`, `CANARYFORGE_*`, `DYLD_*`), Redis-persisted `latestSlo` + unified `project-transition` locks with lease renewal, instant access-token revocation on logout/replay (`revoked-jti` / `revoked-before`), signature-verified non-production mock webhook receiver backed by Redis, proxy `X-Forwarded-Proto` `Secure` sticky cookies, and GitHub Actions CI.
 
 ## Architecture
 

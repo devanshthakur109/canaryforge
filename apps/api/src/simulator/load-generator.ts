@@ -3,6 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { z } from 'zod';
 import { AppError } from '../errors/app-error.js';
+import { assertSafeEgressUrlSync } from '../security/ssrf.js';
 
 export const DEFAULT_LOAD_PATH = '/api/work';
 export const DEFAULT_DURATION_SECONDS = 10;
@@ -11,6 +12,8 @@ export const DEFAULT_CONCURRENCY = 5;
 const DEFAULT_MAX_LATENCY_SAMPLES = 500;
 const REQUEST_TIMEOUT_MS = 5_000;
 const SCHEDULER_TICK_MS = 20;
+const COMPLETED_SESSION_TTL_MS = 15 * 60_000;
+const MAX_COMPLETED_SESSIONS = 50;
 
 export const startLoadBurstSchema = z.object({
   targetBaseUrl: httpUrlSchema.optional(),
@@ -57,6 +60,7 @@ export interface LoadGeneratorOptions {
   readonly defaultProxyBaseUrl: string;
   readonly requestTimeoutMs?: number;
   readonly maxLatencySamples?: number;
+  readonly allowLoopback?: boolean;
 }
 
 export interface LoadGeneratorInstance {
@@ -145,10 +149,36 @@ export function createLoadGenerator(options: LoadGeneratorOptions): LoadGenerato
   const defaultProxyBaseUrl = options.defaultProxyBaseUrl;
   const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   const maxLatencySamples = options.maxLatencySamples ?? DEFAULT_MAX_LATENCY_SAMPLES;
+  const allowLoopback = options.allowLoopback ?? process.env['NODE_ENV'] !== 'production';
 
   const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16 });
   const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16 });
   const sessions = new Map<string, ActiveSession>();
+
+  const pruneCompletedSessions = (): void => {
+    const cutoffMs = Date.now() - COMPLETED_SESSION_TTL_MS;
+    const completed: { readonly id: string; readonly endsAtMs: number }[] = [];
+    for (const [id, session] of sessions.entries()) {
+      if (session.running) {
+        continue;
+      }
+      if (session.endsAtMs < cutoffMs) {
+        sessions.delete(id);
+      } else {
+        completed.push({ id, endsAtMs: session.endsAtMs });
+      }
+    }
+    if (completed.length > MAX_COMPLETED_SESSIONS) {
+      completed.sort((a, b) => a.endsAtMs - b.endsAtMs);
+      const excess = completed.length - MAX_COMPLETED_SESSIONS;
+      for (let i = 0; i < excess; i += 1) {
+        const entry = completed[i];
+        if (entry !== undefined) {
+          sessions.delete(entry.id);
+        }
+      }
+    }
+  };
 
   const finalizeSession = (session: ActiveSession, abortInFlight: boolean): void => {
     if (!session.running) {
@@ -311,9 +341,10 @@ export function createLoadGenerator(options: LoadGeneratorOptions): LoadGenerato
       );
     }
 
+    pruneCompletedSessions();
     const baseUrl = parsed.data.targetBaseUrl ?? defaultProxyBaseUrl;
     const targetUrl = buildTargetUrl(baseUrl, parsed.data.path);
-    const parsedUrl = new URL(targetUrl);
+    const parsedUrl = assertSafeEgressUrlSync(targetUrl, { allowLoopback });
     const startedMs = Date.now();
     const endsAtMs = startedMs + parsed.data.durationSeconds * 1000;
 
@@ -365,6 +396,7 @@ export function createLoadGenerator(options: LoadGeneratorOptions): LoadGenerato
   };
 
   const getLoadStatus = (projectId: string): LoadSessionSnapshot | null => {
+    pruneCompletedSessions();
     const session = sessions.get(projectId);
     return session !== undefined ? toSnapshot(session) : null;
   };

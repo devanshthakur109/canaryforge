@@ -78,6 +78,7 @@ export const jwtAccessPayloadSchema = z.object({
   type: z.literal('access'),
   jti: uuidSchema,
   iat: z.number().int().nonnegative(),
+  iatMs: z.number().int().nonnegative().optional(),
   exp: z.number().int().positive(),
 });
 

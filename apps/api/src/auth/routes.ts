@@ -11,18 +11,31 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Redis } from 'ioredis';
 import { AuditAction, Prisma, UserRole, type PrismaClient } from '../db/prisma.js';
 import { AppError } from '../errors/app-error.js';
-import { extractBearerToken, type AuthGuards } from './guards.js';
+import type { RateLimiter, RateLimitPolicies } from '../security/rate-limit.js';
+import {
+  extractBearerToken,
+  REVOKED_BEFORE_KEY_PREFIX,
+  REVOKED_JTI_KEY_PREFIX,
+  type AuthGuards,
+} from './guards.js';
 import { hashTokenSha256, type JwtService } from './jwt.js';
 import { DUMMY_PASSWORD_HASH, hashPassword, verifyPassword } from './password.js';
 
 export const WS_TICKET_KEY_PREFIX = 'canaryforge:ws-ticket:';
 export const WS_TICKET_TTL_SECONDS = 30;
+const DEFAULT_ACCESS_TTL_SECONDS = 900;
 
 export interface AuthRoutesOptions {
   readonly prisma: PrismaClient;
   readonly jwtService: JwtService;
   readonly authGuards: AuthGuards;
   readonly redis?: Redis;
+  readonly accessTtlSeconds?: number;
+  readonly rateLimiter?: RateLimiter;
+  readonly rateLimitPolicies?: Pick<
+    RateLimitPolicies,
+    'login' | 'register' | 'refresh' | 'wsTicket'
+  >;
 }
 
 interface UserRow {
@@ -109,17 +122,47 @@ async function issueSession(
   };
 }
 
+async function revokeUserAccessBeforeNow(
+  redis: Redis | undefined,
+  userId: string,
+  accessTtlSeconds: number,
+): Promise<void> {
+  if (redis === undefined || redis.status === 'end') {
+    return;
+  }
+  await redis.set(
+    `${REVOKED_BEFORE_KEY_PREFIX}${userId}`,
+    String(Date.now()),
+    'EX',
+    Math.max(1, accessTtlSeconds),
+  );
+}
+
+async function revokeAccessJti(
+  redis: Redis | undefined,
+  jti: string,
+  accessTtlSeconds: number,
+): Promise<void> {
+  if (redis === undefined || redis.status === 'end') {
+    return;
+  }
+  await redis.set(`${REVOKED_JTI_KEY_PREFIX}${jti}`, '1', 'EX', Math.max(1, accessTtlSeconds));
+}
+
 async function revokeAllUserSessionsOnReplay(
   prisma: PrismaClient,
   user: { readonly id: string; readonly email: string; readonly role: UserRole },
   familyId: string,
   request: FastifyRequest,
+  redis: Redis | undefined,
+  accessTtlSeconds: number,
 ): Promise<void> {
   const now = new Date();
   await prisma.refreshToken.updateMany({
     where: { userId: user.id, revokedAt: null },
     data: { revokedAt: now },
   });
+  await revokeUserAccessBeforeNow(redis, user.id, accessTtlSeconds);
 
   await writeAuditLog(prisma, {
     actorId: user.id,
@@ -133,9 +176,40 @@ async function revokeAllUserSessionsOnReplay(
 }
 
 export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOptions): void {
-  const { prisma, jwtService, authGuards, redis } = options;
+  const { prisma, jwtService, authGuards, redis, rateLimiter, rateLimitPolicies } = options;
+  const accessTtlSeconds = options.accessTtlSeconds ?? DEFAULT_ACCESS_TTL_SECONDS;
 
-  app.post('/api/v1/auth/register', async (request, reply) => {
+  const registerPreHandlers =
+    rateLimiter !== undefined && rateLimitPolicies !== undefined
+      ? [rateLimiter.limit('register', rateLimitPolicies.register, (req) => req.ip)]
+      : [];
+  const loginPreHandlers =
+    rateLimiter !== undefined && rateLimitPolicies !== undefined
+      ? [
+          rateLimiter.limit('login', rateLimitPolicies.login, (req) => {
+            const body = req.body as { email?: unknown } | undefined;
+            const rawEmail = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+            return `${req.ip}:${rawEmail}`;
+          }),
+        ]
+      : [];
+  const refreshPreHandlers =
+    rateLimiter !== undefined && rateLimitPolicies !== undefined
+      ? [rateLimiter.limit('refresh', rateLimitPolicies.refresh, (req) => req.ip)]
+      : [];
+  const wsTicketPreHandlers =
+    rateLimiter !== undefined && rateLimitPolicies !== undefined
+      ? [
+          authGuards.authenticate,
+          rateLimiter.limit(
+            'ws-ticket',
+            rateLimitPolicies.wsTicket,
+            (req) => req.user?.id ?? req.ip,
+          ),
+        ]
+      : [authGuards.authenticate];
+
+  app.post('/api/v1/auth/register', { preHandler: registerPreHandlers }, async (request, reply) => {
     const input = registerRequestSchema.parse(request.body);
     const passwordHash = await hashPassword(input.password);
 
@@ -179,7 +253,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
     return reply.code(201).send(session);
   });
 
-  app.post('/api/v1/auth/login', async (request, reply) => {
+  app.post('/api/v1/auth/login', { preHandler: loginPreHandlers }, async (request, reply) => {
     const input = loginRequestSchema.parse(request.body);
     const user = await prisma.user.findUnique({
       where: { email: input.email },
@@ -219,7 +293,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
     return reply.code(200).send(session);
   });
 
-  app.post('/api/v1/auth/refresh', async (request, reply) => {
+  app.post('/api/v1/auth/refresh', { preHandler: refreshPreHandlers }, async (request, reply) => {
     const input = refreshTokenRequestSchema.parse(request.body);
     const claims = await jwtService.verifyRefreshToken(input.refreshToken);
     const tokenHash = hashTokenSha256(input.refreshToken);
@@ -245,7 +319,14 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
     }
 
     if (existing.revokedAt !== null) {
-      await revokeAllUserSessionsOnReplay(prisma, existing.user, existing.familyId, request);
+      await revokeAllUserSessionsOnReplay(
+        prisma,
+        existing.user,
+        existing.familyId,
+        request,
+        redis,
+        accessTtlSeconds,
+      );
       throw AppError.unauthorized('Refresh token reuse detected; all sessions revoked');
     }
 
@@ -292,7 +373,14 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
     });
 
     if (!rotated) {
-      await revokeAllUserSessionsOnReplay(prisma, existing.user, existing.familyId, request);
+      await revokeAllUserSessionsOnReplay(
+        prisma,
+        existing.user,
+        existing.familyId,
+        request,
+        redis,
+        accessTtlSeconds,
+      );
       throw AppError.unauthorized('Refresh token reuse detected; all sessions revoked');
     }
 
@@ -325,11 +413,13 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
           },
           data: { revokedAt: now },
         });
+        await revokeAccessJti(redis, accessClaims.jti, accessTtlSeconds);
       } else {
         await prisma.refreshToken.updateMany({
           where: { userId: accessClaims.sub, revokedAt: null },
           data: { revokedAt: now },
         });
+        await revokeUserAccessBeforeNow(redis, accessClaims.sub, accessTtlSeconds);
       }
 
       await writeAuditLog(prisma, {
@@ -402,7 +492,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRoutesOpti
   if (redis !== undefined) {
     app.post(
       '/api/v1/auth/ws-ticket',
-      { preHandler: [authGuards.authenticate] },
+      { preHandler: wsTicketPreHandlers },
       async (request, reply) => {
         if (request.user === undefined) {
           throw AppError.unauthorized('Authentication required');

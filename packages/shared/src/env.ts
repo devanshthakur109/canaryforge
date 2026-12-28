@@ -60,8 +60,33 @@ const optionalHttpUrl = z.preprocess(
   urlWithProtocols(['http:', 'https:'], 'URL').optional(),
 );
 
+const optionalBoolean = z.preprocess((value: unknown): unknown => {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === '') {
+      return undefined;
+    }
+    if (normalized === 'true' || normalized === '1') {
+      return true;
+    }
+    if (normalized === 'false' || normalized === '0') {
+      return false;
+    }
+  }
+  return value;
+}, z.boolean().optional());
+
 const secretString = (label: string) =>
   z.string().min(32, `${label} must be at least 32 characters long`);
+
+const optionalSecretString = (label: string) =>
+  z.preprocess(emptyToUndefined, secretString(label).optional());
 
 const PLACEHOLDER_SECRET_MARKERS = ['dev-only', 'change-me', 'replace-with'] as const;
 
@@ -109,6 +134,9 @@ export const envSchema = z
       604_800,
     ),
     SECRETS_MASTER_KEY: secretString('SECRETS_MASTER_KEY'),
+    WEBHOOK_SIGNING_SECRET: optionalSecretString('WEBHOOK_SIGNING_SECRET'),
+    ALLOW_LOCAL_EGRESS: optionalBoolean,
+    RATE_LIMIT_DISABLED: optionalBoolean,
 
     PROXY_CONFIG_CHANNEL: z.string().trim().min(1).default('canaryforge:proxy:config'),
     BUILD_LOGS_CHANNEL_PREFIX: z.string().trim().min(1).default('canaryforge:build:logs'),
